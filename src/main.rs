@@ -1,4 +1,4 @@
-// DVD → MP4 1440p 59,94fps. Toda a conversão é feita pelo ffmpeg (demuxer dvdvideo).
+// DVD → MP4 1080p 59,94fps. Toda a conversão é feita pelo ffmpeg (demuxer dvdvideo).
 #![windows_subsystem = "windows"]
 use fltk::{app, button::Button, dialog, enums::{Align, Color, Event, FrameType}, frame::Frame, misc::Progress, prelude::*, window::Window};
 use std::io::{BufRead, BufReader, Read};
@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 const DRIVE: &str = "/dev/sr0";
-// Escala pra 1440 de altura respeitando o DAR do DVD (4:3 → 1920, 16:9 → 2560) e fixa 59,94fps.
-const SCALE: &str = "scale='trunc(1440*dar/2)*2':1440:flags=lanczos,setsar=1,fps=60000/1001";
+// Escala pra 1080 de altura respeitando o DAR do DVD (4:3 → 1440, 16:9 → 1920) e fixa 59,94fps.
+const SCALE: &str = "scale='trunc(1080*dar/2)*2':1080:flags=lanczos,setsar=1,fps=60000/1001";
 
 #[derive(Default)]
 struct State {
@@ -187,7 +187,7 @@ fn convert(input: &Path, state: &Mutex<State>, cancel: &AtomicBool) -> Result<Pa
         .args(["-f", "dvdvideo", "-title", &title.to_string(), "-i"])
         .arg(input)
         .args(["-map", "0:v:0", "-map", "0:a:0?", "-vf", &filter])
-        .args(["-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p"])
+        .args(["-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p"])
         .args(["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"])
         .arg(&out)
         .stdout(Stdio::piped())
@@ -246,7 +246,7 @@ fn main() {
     let shared: Shared = Default::default();
 
     let mut win = Window::default().with_size(520, 340).with_label("DVD para MP4");
-    let mut title = Frame::new(0, 12, 520, 34, "DVD → MP4 (1440p, 59,94 fps)");
+    let mut title = Frame::new(0, 12, 520, 34, "DVD → MP4 (1080p, 59,94 fps)");
     title.set_label_size(20);
     title.set_label_color(Color::White);
     let mut drop = Frame::new(20, 55, 480, 90, "Arraste aqui uma ISO ou pasta do DVD");
