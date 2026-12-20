@@ -57,12 +57,26 @@ jobs:
         run: |
           cp target/${{ matrix.target }}/release/dvd2mp4* pkg/ && rm -f pkg/*.d pkg/*.pdb
           cp LEIA-ME.txt pkg/
-          if [ "$RUNNER_OS" = Windows ]; then 7z a dvd2mp4-${{ matrix.name }}.zip ./pkg/*; else (cd pkg && zip -q ../dvd2mp4-${{ matrix.name }}.zip *); fi
+          out=dvd2mp4-${{ matrix.name }}.zip
+          if [ "$RUNNER_OS" = Windows ]; then
+            7z a $out ./pkg/*
+          elif [ "$RUNNER_OS" = Linux ]; then
+            # AppImage: um arquivo só, com ícone e atalho; o ffmpeg vai junto em usr/bin, ao lado do app
+            out=dvd2mp4-${{ matrix.name }}.AppImage
+            mkdir -p AppDir/usr/bin && cp pkg/dvd2mp4 pkg/ffmpeg pkg/ffprobe AppDir/usr/bin/
+            cp ci/dvd2mp4.desktop ci/dvd2mp4.svg AppDir/
+            printf '#!/bin/sh\nexec "$(dirname "$(readlink -f "$0")")/usr/bin/dvd2mp4" "$@"\n' > AppDir/AppRun && chmod +x AppDir/AppRun
+            curl -fsSL -o appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-$(uname -m).AppImage
+            chmod +x appimagetool && APPIMAGE_EXTRACT_AND_RUN=1 ./appimagetool --no-appstream AppDir $out
+          else
+            (cd pkg && zip -q ../$out *)
+          fi
+          echo "OUT=$out" >> $GITHUB_ENV
       - uses: actions/upload-artifact@v4
         with:
           name: dvd2mp4-${{ matrix.name }}
-          path: dvd2mp4-${{ matrix.name }}.zip
+          path: ${{ env.OUT }}
       - if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: dvd2mp4-${{ matrix.name }}.zip
+          files: ${{ env.OUT }}

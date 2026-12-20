@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=DVD para MP4
+Comment=Converte DVD (ISO, pasta ou disco) em vídeo 59,94 fps
+Exec=dvd2mp4
+Icon=dvd2mp4
+Categories=AudioVideo;Video;
+Terminal=false
