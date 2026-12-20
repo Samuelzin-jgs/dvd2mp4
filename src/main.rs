@@ -8,8 +8,26 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 const DRIVE: &str = "/dev/sr0";
-// Escala pra 1440 de altura respeitando o DAR do DVD (4:3 → 1920, 16:9 → 2560) e fixa 59,94fps.
-const SCALE: &str = "scale='trunc(1440*dar/2)*2':1440:flags=lanczos,setsar=1,fps=60000/1001";
+/// (altura, bitrate que o YouTube recomenda pra 60fps em Mbps)
+const RESOLUTIONS: [(u32, f64); 3] = [(720, 7.5), (1080, 12.0), (1440, 24.0)];
+/// Resolução escolhida na janela (índice em RESOLUTIONS); padrão 1440p.
+static RES: AtomicUsize = AtomicUsize::new(2);
+
+/// Escala pra altura `h` respeitando o DAR do DVD (1440: 4:3 → 1920, 16:9 → 2560) e fixa 59,94fps.
+fn scale(h: u32) -> String {
+    format!("scale='trunc({h}*dar/2)*2':{h}:flags=lanczos,setsar=1,fps=60000/1001")
+}
+
+/// Os bitrates da tabela ENCODERS são pra 1440p; escala na mesma proporção da recomendação do YouTube.
+fn scale_rates(args: &[&str], yt_mbps: f64) -> Vec<String> {
+    let f = yt_mbps / 24.0;
+    args.iter()
+        .map(|a| match a.strip_suffix('M').and_then(|n| n.parse::<f64>().ok()) {
+            Some(m) => format!("{}k", (m * f * 1000.0).round()),
+            None => a.to_string(),
+        })
+        .collect()
+}
 
 const CODECS: [&str; 3] = ["H.264", "H.265", "AV1"];
 /// Codec escolhido na janela (índice em CODECS).
@@ -266,8 +284,11 @@ fn convert(input: &Path, state: &Mutex<State>, cancel: &AtomicBool) -> Result<Pa
     let (_, enc, pre, tail, enc_args) = pick_encoder(codec);
     let enc = format!("{} {enc}", CODECS[codec]);
     log(state, &format!("Encoder: {enc}"));
-    let filter = format!("{deint},{SCALE}{tail}");
-    let kind = format!("{kind}, {enc}");
+    let (height, yt_mbps) = RESOLUTIONS[RES.load(Ordering::SeqCst)];
+    let enc_args = scale_rates(enc_args, yt_mbps);
+    log(state, &format!("Resolução: {height}p"));
+    let filter = format!("{deint},{}{tail}", scale(height));
+    let kind = format!("{kind}, {enc}, {height}p");
     set(state, format!("Convertendo título {title} ({:.0} min, {kind})…", duration / 60.0), 0.0);
 
     let mut cmd = tool("ffmpeg");
@@ -276,7 +297,7 @@ fn convert(input: &Path, state: &Mutex<State>, cancel: &AtomicBool) -> Result<Pa
         .args(["-f", "dvdvideo", "-title", &title.to_string(), "-i"])
         .arg(input)
         .args(["-map", "0:v:0", "-map", "0:a:0?", "-vf", &filter])
-        .args(*enc_args)
+        .args(&enc_args)
         .args(["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"])
         .arg(&out)
         .stdout(Stdio::piped())
@@ -351,7 +372,7 @@ fn main() {
     let shared: Shared = Default::default();
 
     let mut win = Window::default().with_size(520, 380).with_label("DVD para MP4");
-    let mut title = Frame::new(0, 12, 520, 34, "DVD → MP4 (1440p, 59,94 fps)");
+    let mut title = Frame::new(0, 12, 520, 34, "DVD → MP4 (59,94 fps)");
     title.set_label_size(20);
     title.set_label_color(Color::White);
     let mut drop = Frame::new(20, 55, 480, 90, "Arraste aqui uma ISO ou pasta do DVD");
@@ -364,12 +385,18 @@ fn main() {
     let mut codec = Choice::new(90, 206, 130, 30, "Codec:");
     codec.add_choice(&CODECS.join("|"));
     codec.set_value(0);
-    codec.set_frame(FrameType::RFlatBox);
-    codec.set_down_frame(FrameType::RFlatBox);
-    codec.set_color(Color::from_rgb(60, 60, 60));
-    codec.set_label_size(15);
-    codec.set_text_size(15);
     codec.set_callback(|c| CODEC.store(c.value().max(0) as usize, Ordering::SeqCst));
+    let mut res = Choice::new(345, 206, 155, 30, "Resolução:");
+    res.add_choice(&RESOLUTIONS.map(|(h, _)| format!("{h}p")).join("|"));
+    res.set_value(2);
+    for c in [&mut codec, &mut res] {
+        c.set_frame(FrameType::RFlatBox);
+        c.set_down_frame(FrameType::RFlatBox);
+        c.set_color(Color::from_rgb(60, 60, 60));
+        c.set_label_size(15);
+        c.set_text_size(15);
+    }
+    res.set_callback(|c| RES.store(c.value().max(0) as usize, Ordering::SeqCst));
     let mut bar = Progress::new(20, 250, 480, 22, "");
     bar.set_maximum(1.0);
     bar.set_frame(FrameType::RFlatBox);
@@ -485,7 +512,9 @@ fn main() {
         for b in [&mut iso, &mut dir, &mut drive] {
             if s.running { b.deactivate() } else { b.activate() }
         }
-        if s.running { codec.deactivate() } else { codec.activate() }
+        for c in [&mut codec, &mut res] {
+            if s.running { c.deactivate() } else { c.activate() }
+        }
         if s.running || s.progress > 0.0 { bar.show() } else { bar.hide() }
         if s.running { cancel.show() } else { cancel.hide() }
         if !s.running && s.output.is_some() { open.show() } else { open.hide() }
@@ -514,17 +543,27 @@ mod tests {
         assert_eq!(classify("").0, "entrelaçado");
     }
 
-    /// Conversão real: DVD=/caminho [CODEC=0|1|2] cargo test --release -- --ignored --nocapture
+    /// Conversão real: DVD=/caminho [CODEC=0|1|2] [RES=0|1|2] cargo test --release -- --ignored --nocapture
     #[test]
     #[ignore]
     fn real_dvd() {
         let state = Mutex::new(State::default());
         CODEC.store(std::env::var("CODEC").map_or(0, |c| c.parse().unwrap()), Ordering::SeqCst);
+        RES.store(std::env::var("RES").map_or(2, |c| c.parse().unwrap()), Ordering::SeqCst);
         let out = convert(Path::new(&std::env::var("DVD").unwrap()), &state, &AtomicBool::new(false));
         let s = state.lock().unwrap();
         println!("{}\nÚLTIMA MSG: {}", s.log, s.msg);
         let out = out.unwrap();
         println!("SAÍDA: {} ({} MB)", out.display(), std::fs::metadata(&out).unwrap().len() / 1_000_000);
+    }
+
+    #[test]
+    fn rates_follow_resolution() {
+        let a = ["-cq", "19", "-maxrate", "30M", "-bufsize", "60M", "-preset", "p4"];
+        assert_eq!(scale_rates(&a, 24.0), ["-cq", "19", "-maxrate", "30000k", "-bufsize", "60000k", "-preset", "p4"]);
+        assert_eq!(scale_rates(&a, 12.0)[3], "15000k");
+        assert_eq!(scale_rates(&a, 7.5)[3], "9375k");
+        assert_eq!(scale(1080), "scale='trunc(1080*dar/2)*2':1080:flags=lanczos,setsar=1,fps=60000/1001");
     }
 
     #[test]
