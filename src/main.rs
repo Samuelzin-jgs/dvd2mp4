@@ -1,33 +1,56 @@
 // DVD → MP4 1440p 59,94fps. Toda a conversão é feita pelo ffmpeg (demuxer dvdvideo).
 #![windows_subsystem = "windows"]
-use fltk::{app, button::Button, dialog, enums::{Align, Color, Event, Font, FrameType}, frame::Frame, misc::Progress, prelude::*, text::{TextBuffer, TextDisplay}, window::Window};
+use fltk::{app, button::Button, menu::Choice, dialog, enums::{Align, Color, Event, Font, FrameType}, frame::Frame, misc::Progress, prelude::*, text::{TextBuffer, TextDisplay}, window::Window};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 const DRIVE: &str = "/dev/sr0";
 // Escala pra 1440 de altura respeitando o DAR do DVD (4:3 → 1920, 16:9 → 2560) e fixa 59,94fps.
 const SCALE: &str = "scale='trunc(1440*dar/2)*2':1440:flags=lanczos,setsar=1,fps=60000/1001";
 
-/// (nome, args antes do -i, sufixo do filtro, args do encoder)
-type Enc = (&'static str, &'static [&'static str], &'static str, &'static [&'static str]);
-// Placa de vídeo primeiro: em PC comum é bem mais rápido que a CPU. x264 no fim sempre funciona.
+const CODECS: [&str; 3] = ["H.264", "H.265", "AV1"];
+/// Codec escolhido na janela (índice em CODECS).
+static CODEC: AtomicUsize = AtomicUsize::new(0);
+
+/// (codec, nome, args antes do -i, sufixo do filtro, args do encoder)
+type Enc = (usize, &'static str, &'static [&'static str], &'static str, &'static [&'static str]);
+const VAAPI: &[&str] = &["-vaapi_device", "/dev/dri/renderD128"];
+const UP: &str = ",format=nv12,hwupload";
+// Placa de vídeo primeiro: em PC comum é bem mais rápido que a CPU; a CPU no fim de cada codec sempre funciona.
+// Teto de 30 Mbps: um pouco acima dos 24 Mbps que o YouTube recomenda pra 1440p60; sem ele o chuvisco
+// de gravação analógica passa de 50 Mbps. Onde o modo de qualidade fixa ignora teto, usa VBR com média
+// 24 Mbps (H.264) ou 16 Mbps (H.265/AV1, que comprimem melhor) e teto 30.
 const ENCODERS: &[Enc] = &[
-    ("NVIDIA", &[], "", &["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "19", "-b:v", "0", "-pix_fmt", "yuv420p"]),
-    ("Intel", &[], "", &["-c:v", "h264_qsv", "-preset", "faster", "-global_quality", "20", "-pix_fmt", "nv12"]),
-    ("AMD", &[], "", &["-c:v", "h264_amf", "-quality", "speed", "-rc", "cqp", "-qp_i", "18", "-qp_p", "20", "-qp_b", "22", "-pix_fmt", "yuv420p"]),
-    ("Apple", &[], "", &["-c:v", "h264_videotoolbox", "-b:v", "30M", "-pix_fmt", "yuv420p"]),
-    ("VAAPI", &["-vaapi_device", "/dev/dri/renderD128"], ",format=nv12,hwupload", &["-c:v", "h264_vaapi", "-qp", "20"]),
-    ("CPU", &[], "", &["-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p"]),
+    (0, "NVIDIA", &[], "", &["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "19", "-b:v", "0", "-maxrate", "30M", "-bufsize", "60M", "-pix_fmt", "yuv420p"]),
+    (0, "Intel", &[], "", &["-c:v", "h264_qsv", "-preset", "faster", "-b:v", "24M", "-maxrate", "30M", "-bufsize", "60M", "-pix_fmt", "nv12"]),
+    (0, "AMD", &[], "", &["-c:v", "h264_amf", "-quality", "speed", "-rc", "vbr_peak", "-b:v", "24M", "-maxrate", "30M", "-bufsize", "60M", "-pix_fmt", "yuv420p"]),
+    (0, "Apple", &[], "", &["-c:v", "h264_videotoolbox", "-b:v", "24M", "-pix_fmt", "yuv420p"]),
+    (0, "VAAPI", VAAPI, UP, &["-c:v", "h264_vaapi", "-rc_mode", "VBR", "-b:v", "24M", "-maxrate", "30M", "-bufsize", "60M"]),
+    (0, "CPU", &[], "", &["-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-maxrate", "30M", "-bufsize", "60M", "-pix_fmt", "yuv420p"]),
+    // hvc1: tag que Apple/QuickTime exigem pra tocar HEVC em MP4
+    (1, "NVIDIA", &[], "", &["-c:v", "hevc_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "25", "-b:v", "0", "-maxrate", "30M", "-bufsize", "60M", "-pix_fmt", "yuv420p", "-tag:v", "hvc1"]),
+    (1, "Intel", &[], "", &["-c:v", "hevc_qsv", "-preset", "faster", "-b:v", "16M", "-maxrate", "30M", "-bufsize", "60M", "-pix_fmt", "nv12", "-tag:v", "hvc1"]),
+    (1, "AMD", &[], "", &["-c:v", "hevc_amf", "-quality", "speed", "-rc", "vbr_peak", "-b:v", "16M", "-maxrate", "30M", "-bufsize", "60M", "-pix_fmt", "yuv420p", "-tag:v", "hvc1"]),
+    (1, "Apple", &[], "", &["-c:v", "hevc_videotoolbox", "-b:v", "16M", "-pix_fmt", "yuv420p", "-tag:v", "hvc1"]),
+    (1, "VAAPI", VAAPI, UP, &["-c:v", "hevc_vaapi", "-rc_mode", "VBR", "-b:v", "16M", "-maxrate", "30M", "-bufsize", "60M", "-tag:v", "hvc1"]),
+    (1, "CPU", &[], "", &["-c:v", "libx265", "-preset", "ultrafast", "-crf", "20", "-maxrate", "30M", "-bufsize", "60M", "-pix_fmt", "yuv420p", "-tag:v", "hvc1"]),
+    // AV1 por hardware só em placas novas (RTX 40+, Arc, RX 7000); nas outras cai no SVT-AV1
+    (2, "NVIDIA", &[], "", &["-c:v", "av1_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "28", "-b:v", "0", "-maxrate", "30M", "-bufsize", "60M", "-pix_fmt", "yuv420p"]),
+    (2, "Intel", &[], "", &["-c:v", "av1_qsv", "-preset", "faster", "-b:v", "16M", "-maxrate", "30M", "-bufsize", "60M", "-pix_fmt", "nv12"]),
+    (2, "AMD", &[], "", &["-c:v", "av1_amf", "-quality", "speed", "-rc", "vbr_peak", "-b:v", "16M", "-maxrate", "30M", "-bufsize", "60M", "-pix_fmt", "yuv420p"]),
+    (2, "VAAPI", VAAPI, UP, &["-c:v", "av1_vaapi", "-rc_mode", "VBR", "-b:v", "16M", "-maxrate", "30M", "-bufsize", "60M"]),
+    (2, "CPU", &[], "", &["-c:v", "libsvtav1", "-preset", "10", "-crf", "30", "-maxrate", "30M", "-bufsize", "60M", "-pix_fmt", "yuv420p"]),
 ];
 
-/// Primeiro encoder que consegue gerar 1440p60 nesta máquina (teste de 0,2 s).
-fn pick_encoder() -> &'static Enc {
-    ENCODERS
-        .iter()
-        .find(|(_, pre, tail, args)| {
+/// Primeiro encoder do codec que consegue gerar 1440p60 nesta máquina (teste de 0,2 s).
+fn pick_encoder(codec: usize) -> &'static Enc {
+    let mut of_codec = ENCODERS.iter().filter(|e| e.0 == codec);
+    let cpu = of_codec.clone().last().unwrap();
+    of_codec
+        .find(|(_, _, pre, tail, args)| {
             tool("ffmpeg")
                 .args(["-v", "error", "-nostdin"])
                 .args(*pre)
@@ -39,7 +62,7 @@ fn pick_encoder() -> &'static Enc {
                 .status()
                 .is_ok_and(|s| s.success())
         })
-        .unwrap_or(&ENCODERS[ENCODERS.len() - 1])
+        .unwrap_or(cpu)
 }
 
 #[derive(Default)]
@@ -239,7 +262,9 @@ fn convert(input: &Path, state: &Mutex<State>, cancel: &AtomicBool) -> Result<Pa
     set(state, format!("Analisando o tipo de gravação (título {title})…"), 0.0);
     let (kind, deint) = detect(input, title, duration);
     log(state, &format!("Tipo de gravação: {kind}"));
-    let (enc, pre, tail, enc_args) = pick_encoder();
+    let codec = CODEC.load(Ordering::SeqCst);
+    let (_, enc, pre, tail, enc_args) = pick_encoder(codec);
+    let enc = format!("{} {enc}", CODECS[codec]);
     log(state, &format!("Encoder: {enc}"));
     let filter = format!("{deint},{SCALE}{tail}");
     let kind = format!("{kind}, {enc}");
@@ -325,7 +350,7 @@ fn main() {
     };
     let shared: Shared = Default::default();
 
-    let mut win = Window::default().with_size(520, 340).with_label("DVD para MP4");
+    let mut win = Window::default().with_size(520, 380).with_label("DVD para MP4");
     let mut title = Frame::new(0, 12, 520, 34, "DVD → MP4 (1440p, 59,94 fps)");
     title.set_label_size(20);
     title.set_label_color(Color::White);
@@ -336,22 +361,31 @@ fn main() {
     let mut iso = Button::new(20, 160, 150, 36, "📀 Abrir ISO…");
     let mut dir = Button::new(180, 160, 150, 36, "📁 Abrir pasta…");
     let mut drive = Button::new(340, 160, 160, 36, "💿 Ler do DVD");
-    let mut bar = Progress::new(20, 210, 480, 22, "");
+    let mut codec = Choice::new(90, 206, 130, 30, "Codec:");
+    codec.add_choice(&CODECS.join("|"));
+    codec.set_value(0);
+    codec.set_frame(FrameType::RFlatBox);
+    codec.set_down_frame(FrameType::RFlatBox);
+    codec.set_color(Color::from_rgb(60, 60, 60));
+    codec.set_label_size(15);
+    codec.set_text_size(15);
+    codec.set_callback(|c| CODEC.store(c.value().max(0) as usize, Ordering::SeqCst));
+    let mut bar = Progress::new(20, 250, 480, 22, "");
     bar.set_maximum(1.0);
     bar.set_frame(FrameType::RFlatBox);
     bar.set_color(Color::from_rgb(60, 60, 60));
     bar.set_selection_color(hover);
     bar.set_label_color(Color::White);
-    let mut status = Frame::new(20, 236, 480, 54, "");
+    let mut status = Frame::new(20, 276, 480, 54, "");
     status.set_align(Align::Inside | Align::Wrap | Align::Center);
-    let mut cancel = Button::new(20, 296, 120, 30, "Cancelar");
-    let mut open = Button::new(150, 296, 200, 30, "Abrir pasta do vídeo");
-    let mut logbtn = Button::new(380, 296, 120, 30, "Ver log ▾");
+    let mut cancel = Button::new(20, 336, 120, 30, "Cancelar");
+    let mut open = Button::new(150, 336, 200, 30, "Abrir pasta do vídeo");
+    let mut logbtn = Button::new(380, 336, 120, 30, "Ver log ▾");
     for b in [&mut iso, &mut dir, &mut drive, &mut cancel, &mut open, &mut logbtn] {
         style(b);
     }
     let mut logbuf = TextBuffer::default();
-    let mut logview = TextDisplay::new(20, 340, 480, 250, "");
+    let mut logview = TextDisplay::new(20, 380, 480, 250, "");
     logview.set_buffer(logbuf.clone());
     logview.set_frame(FrameType::RFlatBox);
     logview.set_color(fill);
@@ -399,10 +433,10 @@ fn main() {
     logbtn.set_callback(move |b| {
         if lv.visible() {
             lv.hide();
-            w.set_size(520, 340);
+            w.set_size(520, 380);
             b.set_label("Ver log ▾");
         } else {
-            w.set_size(520, 605);
+            w.set_size(520, 645);
             lv.show();
             b.set_label("Ocultar log ▴");
         }
@@ -451,6 +485,7 @@ fn main() {
         for b in [&mut iso, &mut dir, &mut drive] {
             if s.running { b.deactivate() } else { b.activate() }
         }
+        if s.running { codec.deactivate() } else { codec.activate() }
         if s.running || s.progress > 0.0 { bar.show() } else { bar.hide() }
         if s.running { cancel.show() } else { cancel.hide() }
         if !s.running && s.output.is_some() { open.show() } else { open.hide() }
@@ -479,11 +514,12 @@ mod tests {
         assert_eq!(classify("").0, "entrelaçado");
     }
 
-    /// Conversão real: DVD=/caminho cargo test --release -- --ignored --nocapture
+    /// Conversão real: DVD=/caminho [CODEC=0|1|2] cargo test --release -- --ignored --nocapture
     #[test]
     #[ignore]
     fn real_dvd() {
         let state = Mutex::new(State::default());
+        CODEC.store(std::env::var("CODEC").map_or(0, |c| c.parse().unwrap()), Ordering::SeqCst);
         let out = convert(Path::new(&std::env::var("DVD").unwrap()), &state, &AtomicBool::new(false));
         let s = state.lock().unwrap();
         println!("{}\nÚLTIMA MSG: {}", s.log, s.msg);
