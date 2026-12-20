@@ -46,6 +46,10 @@ jobs:
           cd ../pkg && chmod +x ff* && ls -la
           # sem o demuxer dvdvideo o app não serve pra nada: falha aqui em vez de publicar quebrado
           ./ffmpeg -hide_banner -h demuxer=dvdvideo | grep -q title
+          # encoders de CPU são o plano B de cada codec; no Mac o VideoToolbox é a "placa de vídeo"
+          need="libx264 libx265 libsvtav1"
+          [ "$RUNNER_OS" = macOS ] && need="$need h264_videotoolbox hevc_videotoolbox"
+          for e in $need; do ./ffmpeg -hide_banner -encoders | grep -q " $e " || { echo "ffmpeg sem $e"; exit 1; }; done
 
       - name: empacotar
         run: |
