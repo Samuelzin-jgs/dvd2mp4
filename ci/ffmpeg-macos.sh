@@ -23,6 +23,9 @@ perl -i -pe 's/^\s*cmake_policy\(SET CMP00(25|54) OLD\)//' x265_4.1/source/CMake
 # no Mac ARM o CMake diz "arm64" e o x265 só liga o NEON com "aarch64"; sem isso o código ARM não compila
 X265=(-DCMAKE_INSTALL_PREFIX="$P" -DENABLE_SHARED=OFF -DENABLE_CLI=OFF -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5)
 [ "$(uname -m)" = arm64 ] && X265+=(-DCMAKE_SYSTEM_PROCESSOR=aarch64)
+# shortcut: no Mac Intel o libx265.a estático sai sem os intrínsecos SSE (setupIntrinsicDCT_* indefinidos no link);
+# sem assembly o H.265 pela CPU fica mais lento, mas lá o Automático usa o VideoToolbox antes. Rever numa versão nova do x265.
+[ "$(uname -m)" = x86_64 ] && X265+=(-DENABLE_ASSEMBLY=OFF)
 (cd x265_4.1/build && cmake ../source "${X265[@]}" && make -j"$J" install) ||
   # plano B: sem assembly (mais lento, mas o x265 é só o plano B do H.265 no Mac; o VideoToolbox vem antes)
   (rm -rf x265_4.1/build/* && cd x265_4.1/build && cmake ../source "${X265[@]}" -DENABLE_ASSEMBLY=OFF && make -j"$J" install)
