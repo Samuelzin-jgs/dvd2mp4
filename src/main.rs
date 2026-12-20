@@ -8,6 +8,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 const DRIVE: &str = "/dev/sr0";
+const FORMATS: [&str; 3] = ["MP4", "MKV", "MOV"];
+/// Formato (contêiner) escolhido na janela (índice em FORMATS).
+static FMT: AtomicUsize = AtomicUsize::new(0);
+
 /// (altura, bitrate que o YouTube recomenda pra 60fps em Mbps)
 const RESOLUTIONS: [(u32, f64); 3] = [(720, 7.5), (1080, 12.0), (1440, 24.0)];
 /// Resolução escolhida na janela (índice em RESOLUTIONS); padrão 1440p.
@@ -63,24 +67,45 @@ const ENCODERS: &[Enc] = &[
     (2, "CPU", &[], "", &["-c:v", "libsvtav1", "-preset", "10", "-crf", "30", "-maxrate", "30M", "-bufsize", "60M", "-pix_fmt", "yuv420p"]),
 ];
 
-/// Primeiro encoder do codec que consegue gerar 1440p60 nesta máquina (teste de 0,2 s).
-fn pick_encoder(codec: usize) -> &'static Enc {
-    let mut of_codec = ENCODERS.iter().filter(|e| e.0 == codec);
-    let cpu = of_codec.clone().last().unwrap();
-    of_codec
-        .find(|(_, _, pre, tail, args)| {
-            tool("ffmpeg")
-                .args(["-v", "error", "-nostdin"])
-                .args(*pre)
-                .args(["-f", "lavfi", "-i", "color=s=2560x1440:r=60000/1001:d=0.2", "-vf", &format!("format=yuv420p{tail}")])
-                .args(*args)
-                .args(["-f", "null", "-"])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
+/// Encoders que fazem sentido neste sistema; "Automático" testa na ordem e cai na CPU.
+fn encoder_names() -> Vec<&'static str> {
+    ["Automático", "NVIDIA", "Intel", "AMD", "Apple", "VAAPI", "CPU"]
+        .into_iter()
+        .filter(|n| match *n {
+            "Apple" => cfg!(target_os = "macos"),
+            "VAAPI" => cfg!(target_os = "linux"),
+            _ => true,
         })
-        .unwrap_or(cpu)
+        .collect()
+}
+/// Encoder escolhido na janela.
+static ENC_CHOICE: Mutex<&str> = Mutex::new("Automático");
+
+/// Teste de 0,2 s: o encoder consegue gerar 1440p60 nesta máquina?
+fn works((_, _, pre, tail, args): &Enc) -> bool {
+    tool("ffmpeg")
+        .args(["-v", "error", "-nostdin"])
+        .args(*pre)
+        .args(["-f", "lavfi", "-i", "color=s=2560x1440:r=60000/1001:d=0.2", "-vf", &format!("format=yuv420p{tail}")])
+        .args(*args)
+        .args(["-f", "null", "-"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Automático: primeiro que funciona, senão CPU. Escolha manual: esse ou erro (não troca escondido).
+fn pick_encoder(codec: usize, choice: &str) -> Result<&'static Enc, String> {
+    let mut of_codec = ENCODERS.iter().filter(|e| e.0 == codec);
+    if choice == "Automático" {
+        let cpu = of_codec.clone().last().unwrap();
+        return Ok(of_codec.find(|e| works(e)).unwrap_or(cpu));
+    }
+    of_codec
+        .find(|e| e.1 == choice)
+        .filter(|e| works(e))
+        .ok_or_else(|| format!("O encoder {choice} não funciona neste PC com {}.\nEscolha outro encoder ou Automático.", CODECS[codec]))
 }
 
 #[derive(Default)]
@@ -236,7 +261,7 @@ fn longest_title(input: &Path) -> Option<(u32, f64)> {
         .max_by(|a, b| a.1.total_cmp(&b.1))
 }
 
-fn output_path(input: &Path) -> PathBuf {
+fn output_path(input: &Path, ext: &str) -> PathBuf {
     let (dir, name) = if input.starts_with("/dev") {
         let videos = dirs_videos();
         (videos, "DVD".to_string())
@@ -250,11 +275,11 @@ fn output_path(input: &Path) -> PathBuf {
         let name = base.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or("DVD".into());
         (base.parent().map(Path::to_path_buf).unwrap_or_default(), name)
     };
-    let mut out = dir.join(format!("{name}.mp4"));
+    let mut out = dir.join(format!("{name}.{ext}"));
     let mut n = 1;
     while out.exists() {
         n += 1;
-        out = dir.join(format!("{name} ({n}).mp4"));
+        out = dir.join(format!("{name} ({n}).{ext}"));
     }
     out
 }
@@ -272,16 +297,20 @@ fn dirs_videos() -> PathBuf {
 }
 
 fn convert(input: &Path, state: &Mutex<State>, cancel: &AtomicBool) -> Result<PathBuf, String> {
+    let (codec, fmt) = (CODEC.load(Ordering::SeqCst), FMT.load(Ordering::SeqCst));
+    if CODECS[codec] == "AV1" && FORMATS[fmt] == "MOV" {
+        return Err("AV1 não funciona em MOV.\nEscolha MP4 ou MKV, ou outro codec.".into());
+    }
     log(state, &format!("Entrada: {}", input.display()));
     let (title, duration) = longest_title(input)
         .ok_or("Não consegui ler isso como DVD.\nUse uma ISO de DVD, uma pasta VIDEO_TS ou um disco no leitor.")?;
-    let out = output_path(input);
+    let out = output_path(input, &FORMATS[fmt].to_lowercase());
     log(state, &format!("Título mais longo: {title} ({:.0} min)", duration / 60.0));
     set(state, format!("Analisando o tipo de gravação (título {title})…"), 0.0);
     let (kind, deint) = detect(input, title, duration);
     log(state, &format!("Tipo de gravação: {kind}"));
-    let codec = CODEC.load(Ordering::SeqCst);
-    let (_, enc, pre, tail, enc_args) = pick_encoder(codec);
+    let choice = *ENC_CHOICE.lock().unwrap();
+    let (_, enc, pre, tail, enc_args) = pick_encoder(codec, choice)?;
     let enc = format!("{} {enc}", CODECS[codec]);
     log(state, &format!("Encoder: {enc}"));
     let (height, yt_mbps) = RESOLUTIONS[RES.load(Ordering::SeqCst)];
@@ -298,7 +327,9 @@ fn convert(input: &Path, state: &Mutex<State>, cancel: &AtomicBool) -> Result<Pa
         .arg(input)
         .args(["-map", "0:v:0", "-map", "0:a:0?", "-vf", &filter])
         .args(&enc_args)
-        .args(["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"])
+        .args(["-c:a", "aac", "-b:a", "192k"])
+        // faststart (índice no começo, toca antes de baixar tudo) só existe em MP4/MOV
+        .args(if FORMATS[fmt] == "MKV" { &[][..] } else { &["-movflags", "+faststart"][..] })
         .arg(&out)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -353,7 +384,49 @@ fn convert(input: &Path, state: &Mutex<State>, cancel: &AtomicBool) -> Result<Pa
     Ok(out)
 }
 
+/// ~/.config/dvd2mp4.conf, %APPDATA%\dvd2mp4.conf ou ~/Library/Preferences/dvd2mp4.conf
+fn config_path() -> Option<PathBuf> {
+    let var = |k| std::env::var_os(k).map(PathBuf::from);
+    let dir = if cfg!(windows) {
+        var("APPDATA")?
+    } else if cfg!(target_os = "macos") {
+        var("HOME")?.join("Library/Preferences")
+    } else {
+        var("XDG_CONFIG_HOME").or_else(|| Some(var("HOME")?.join(".config")))?
+    };
+    Some(dir.join("dvd2mp4.conf"))
+}
+
+/// Uma linha por escolha: codec, resolução, formato (índices) e nome do encoder.
+fn settings_text() -> String {
+    let i = |a: &AtomicUsize| a.load(Ordering::SeqCst);
+    format!("{}\n{}\n{}\n{}\n", i(&CODEC), i(&RES), i(&FMT), ENC_CHOICE.lock().unwrap())
+}
+
+/// Aplica um arquivo de configuração; linha inválida (arquivo antigo/editado) mantém o padrão.
+fn apply_settings(text: &str) {
+    let mut l = text.lines();
+    for (atomic, len) in [(&CODEC, CODECS.len()), (&RES, RESOLUTIONS.len()), (&FMT, FORMATS.len())] {
+        if let Some(v) = l.next().and_then(|v| v.parse().ok()).filter(|v| *v < len) {
+            atomic.store(v, Ordering::SeqCst);
+        }
+    }
+    if let Some(e) = l.next().and_then(|e| encoder_names().into_iter().find(|n| *n == e)) {
+        *ENC_CHOICE.lock().unwrap() = e;
+    }
+}
+
+fn save_settings() {
+    if let Some(p) = config_path() {
+        p.parent().map(std::fs::create_dir_all);
+        std::fs::write(p, settings_text()).ok();
+    }
+}
+
 fn main() {
+    if let Some(text) = config_path().and_then(|p| std::fs::read_to_string(p).ok()) {
+        apply_settings(&text);
+    }
     let app = app::App::default().with_scheme(app::Scheme::Gtk);
     // tema escuro com as cores do egui
     app::background(27, 27, 27);
@@ -371,7 +444,7 @@ fn main() {
     };
     let shared: Shared = Default::default();
 
-    let mut win = Window::default().with_size(520, 380).with_label("DVD para MP4");
+    let mut win = Window::default().with_size(520, 420).with_label("DVD para MP4");
     let mut title = Frame::new(0, 12, 520, 34, "DVD → MP4 (59,94 fps)");
     title.set_label_size(20);
     title.set_label_color(Color::White);
@@ -382,37 +455,58 @@ fn main() {
     let mut iso = Button::new(20, 160, 150, 36, "📀 Abrir ISO…");
     let mut dir = Button::new(180, 160, 150, 36, "📁 Abrir pasta…");
     let mut drive = Button::new(340, 160, 160, 36, "💿 Ler do DVD");
-    let mut codec = Choice::new(90, 206, 130, 30, "Codec:");
+    let mut codec = Choice::new(72, 206, 95, 30, "Codec:");
     codec.add_choice(&CODECS.join("|"));
-    codec.set_value(0);
-    codec.set_callback(|c| CODEC.store(c.value().max(0) as usize, Ordering::SeqCst));
-    let mut res = Choice::new(345, 206, 155, 30, "Resolução:");
+    codec.set_value(CODEC.load(Ordering::SeqCst) as i32);
+    codec.set_callback(|c| {
+        CODEC.store(c.value().max(0) as usize, Ordering::SeqCst);
+        save_settings();
+    });
+    let mut res = Choice::new(252, 206, 85, 30, "Resolução:");
     res.add_choice(&RESOLUTIONS.map(|(h, _)| format!("{h}p")).join("|"));
-    res.set_value(2);
-    for c in [&mut codec, &mut res] {
+    res.set_value(RES.load(Ordering::SeqCst) as i32);
+    let mut fmt = Choice::new(412, 206, 88, 30, "Formato:");
+    fmt.add_choice(&FORMATS.join("|"));
+    fmt.set_value(FMT.load(Ordering::SeqCst) as i32);
+    fmt.set_callback(|c| {
+        FMT.store(c.value().max(0) as usize, Ordering::SeqCst);
+        save_settings();
+    });
+    let mut encsel = Choice::new(72, 246, 150, 30, "Encoder:");
+    encsel.add_choice(&encoder_names().join("|"));
+    let current = *ENC_CHOICE.lock().unwrap();
+    encsel.set_value(encoder_names().iter().position(|n| *n == current).unwrap_or(0) as i32);
+    encsel.set_callback(|c| {
+        *ENC_CHOICE.lock().unwrap() = encoder_names()[c.value().max(0) as usize];
+        save_settings();
+    });
+    for c in [&mut codec, &mut res, &mut fmt, &mut encsel] {
         c.set_frame(FrameType::RFlatBox);
         c.set_down_frame(FrameType::RFlatBox);
         c.set_color(Color::from_rgb(60, 60, 60));
         c.set_label_size(15);
         c.set_text_size(15);
     }
-    res.set_callback(|c| RES.store(c.value().max(0) as usize, Ordering::SeqCst));
-    let mut bar = Progress::new(20, 250, 480, 22, "");
+    res.set_callback(|c| {
+        RES.store(c.value().max(0) as usize, Ordering::SeqCst);
+        save_settings();
+    });
+    let mut bar = Progress::new(20, 290, 480, 22, "");
     bar.set_maximum(1.0);
     bar.set_frame(FrameType::RFlatBox);
     bar.set_color(Color::from_rgb(60, 60, 60));
     bar.set_selection_color(hover);
     bar.set_label_color(Color::White);
-    let mut status = Frame::new(20, 276, 480, 54, "");
+    let mut status = Frame::new(20, 316, 480, 54, "");
     status.set_align(Align::Inside | Align::Wrap | Align::Center);
-    let mut cancel = Button::new(20, 336, 120, 30, "Cancelar");
-    let mut open = Button::new(150, 336, 200, 30, "Abrir pasta do vídeo");
-    let mut logbtn = Button::new(380, 336, 120, 30, "Ver log ▾");
+    let mut cancel = Button::new(20, 376, 120, 30, "Cancelar");
+    let mut open = Button::new(150, 376, 200, 30, "Abrir pasta do vídeo");
+    let mut logbtn = Button::new(380, 376, 120, 30, "Ver log ▾");
     for b in [&mut iso, &mut dir, &mut drive, &mut cancel, &mut open, &mut logbtn] {
         style(b);
     }
     let mut logbuf = TextBuffer::default();
-    let mut logview = TextDisplay::new(20, 380, 480, 250, "");
+    let mut logview = TextDisplay::new(20, 420, 480, 250, "");
     logview.set_buffer(logbuf.clone());
     logview.set_frame(FrameType::RFlatBox);
     logview.set_color(fill);
@@ -460,10 +554,10 @@ fn main() {
     logbtn.set_callback(move |b| {
         if lv.visible() {
             lv.hide();
-            w.set_size(520, 380);
+            w.set_size(520, 420);
             b.set_label("Ver log ▾");
         } else {
-            w.set_size(520, 645);
+            w.set_size(520, 685);
             lv.show();
             b.set_label("Ocultar log ▴");
         }
@@ -512,7 +606,7 @@ fn main() {
         for b in [&mut iso, &mut dir, &mut drive] {
             if s.running { b.deactivate() } else { b.activate() }
         }
-        for c in [&mut codec, &mut res] {
+        for c in [&mut codec, &mut res, &mut fmt, &mut encsel] {
             if s.running { c.deactivate() } else { c.activate() }
         }
         if s.running || s.progress > 0.0 { bar.show() } else { bar.hide() }
@@ -526,9 +620,9 @@ mod tests {
     use super::*;
     #[test]
     fn output_names() {
-        assert_eq!(output_path(Path::new("/x/Filme.iso")), PathBuf::from("/x/Filme.mp4"));
-        assert_eq!(output_path(Path::new("/x/Filme/VIDEO_TS")), PathBuf::from("/x/Filme.mp4"));
-        assert_eq!(output_path(Path::new("/x/Filme")), PathBuf::from("/x/Filme.mp4"));
+        assert_eq!(output_path(Path::new("/x/Filme.iso"), "mp4"), PathBuf::from("/x/Filme.mp4"));
+        assert_eq!(output_path(Path::new("/x/Filme/VIDEO_TS"), "mkv"), PathBuf::from("/x/Filme.mkv"));
+        assert_eq!(output_path(Path::new("/x/Filme"), "mov"), PathBuf::from("/x/Filme.mov"));
     }
 
     fn report(rep: [u32; 3], multi: [u32; 3]) -> String {
@@ -543,12 +637,14 @@ mod tests {
         assert_eq!(classify("").0, "entrelaçado");
     }
 
-    /// Conversão real: DVD=/caminho [CODEC=0|1|2] [RES=0|1|2] cargo test --release -- --ignored --nocapture
+    /// Conversão real: DVD=/caminho [CODEC=0|1|2] [RES=0|1|2] [FMT=0|1|2] [ENC=NVIDIA|CPU|…] cargo test --release -- --ignored --nocapture
     #[test]
     #[ignore]
     fn real_dvd() {
         let state = Mutex::new(State::default());
         CODEC.store(std::env::var("CODEC").map_or(0, |c| c.parse().unwrap()), Ordering::SeqCst);
+        *ENC_CHOICE.lock().unwrap() = std::env::var("ENC").map_or("Automático", |e| e.leak());
+        FMT.store(std::env::var("FMT").map_or(0, |c| c.parse().unwrap()), Ordering::SeqCst);
         RES.store(std::env::var("RES").map_or(2, |c| c.parse().unwrap()), Ordering::SeqCst);
         let out = convert(Path::new(&std::env::var("DVD").unwrap()), &state, &AtomicBool::new(false));
         let s = state.lock().unwrap();
@@ -564,6 +660,21 @@ mod tests {
         assert_eq!(scale_rates(&a, 12.0)[3], "15000k");
         assert_eq!(scale_rates(&a, 7.5)[3], "9375k");
         assert_eq!(scale(1080), "scale='trunc(1080*dar/2)*2':1080:flags=lanczos,setsar=1,fps=60000/1001");
+    }
+
+    #[test]
+    fn manual_encoder_never_swaps() {
+        // não existe AV1 da Apple: escolha manual tem que dar erro, não cair na CPU
+        assert!(pick_encoder(2, "Apple").unwrap_err().contains("Apple"));
+    }
+
+    #[test]
+    fn settings_roundtrip() {
+        apply_settings("1\n0\n2\nCPU\n");
+        assert_eq!(settings_text(), "1\n0\n2\nCPU\n");
+        apply_settings("9\nlixo\n1\nPlacaInexistente\n"); // inválidos mantêm o que estava
+        assert_eq!(settings_text(), "1\n0\n1\nCPU\n");
+        apply_settings("0\n2\n0\nAutomático\n");
     }
 
     #[test]
