@@ -27,6 +27,10 @@ X265=(-DCMAKE_INSTALL_PREFIX="$P" -DENABLE_SHARED=OFF -DENABLE_CLI=OFF -DCMAKE_B
   # plano B: sem assembly (mais lento, mas o x265 é só o plano B do H.265 no Mac; o VideoToolbox vem antes)
   (rm -rf x265_4.1/build/* && cd x265_4.1/build && cmake ../source "${X265[@]}" -DENABLE_ASSEMBLY=OFF && make -j"$J" install)
 
+# o x265.pc gerado no Mac lista libs de GCC que o clang não tem; no Mac ele só precisa da libc++
+grep Libs.private "$P/lib/pkgconfig/x265.pc" || true
+perl -i -pe 's/^Libs.private:.*/Libs.private: -lc++/' "$P/lib/pkgconfig/x265.pc"
+
 git clone -q --depth 1 -b v3.0.2 https://gitlab.com/AOMediaCodec/SVT-AV1.git
 (cd SVT-AV1/Build && cmake .. -DCMAKE_INSTALL_PREFIX="$P" -DBUILD_SHARED_LIBS=OFF -DBUILD_APPS=OFF -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 && make -j"$J" install)
 
@@ -36,7 +40,8 @@ cd ffmpeg-8.0
 ./configure --prefix="$P" --pkg-config-flags=--static --extra-cflags="-I$P/include" --extra-ldflags="-L$P/lib" \
   --enable-gpl --enable-static --disable-shared --disable-ffplay --disable-doc --disable-debug \
   --enable-libx264 --enable-libx265 --enable-libsvtav1 --enable-libdvdnav --enable-libdvdread --enable-videotoolbox \
-  --disable-lzma --disable-sdl2 --disable-xlib --disable-libxcb --disable-iconv
+  --disable-lzma --disable-sdl2 --disable-xlib --disable-libxcb --disable-iconv \
+  || { tail -40 ffbuild/config.log; exit 1; }
 make -j"$J"
 cp ffmpeg ffprobe "$OUT/"
 
