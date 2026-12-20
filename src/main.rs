@@ -1,7 +1,7 @@
 // DVD → MP4 1440p 59,94fps. Toda a conversão é feita pelo ffmpeg (demuxer dvdvideo).
 #![windows_subsystem = "windows"]
-use fltk::{app, button::Button, dialog, enums::{Align, Color, Event, FrameType}, frame::Frame, misc::Progress, prelude::*, window::Window};
-use std::io::{BufRead, BufReader, Read};
+use fltk::{app, button::Button, dialog, enums::{Align, Color, Event, Font, FrameType}, frame::Frame, misc::Progress, prelude::*, text::{TextBuffer, TextDisplay}, window::Window};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -48,6 +48,7 @@ struct State {
     progress: f64,
     running: bool,
     output: Option<PathBuf>,
+    log: String,
 }
 
 type Shared = (Arc<Mutex<State>>, Arc<AtomicBool>);
@@ -71,8 +72,33 @@ fn start(input: PathBuf, (state, cancel): &Shared) {
             }
             Err(e) => s.msg = e,
         }
+        let line = format!("{}\n", s.msg);
+        s.log.push_str(&line);
         app::awake();
     });
+}
+
+fn log(state: &Mutex<State>, line: &str) {
+    let mut s = state.lock().unwrap();
+    s.log.push_str(line);
+    s.log.push('\n');
+    app::awake();
+}
+
+/// "faltam ~1h05" / "faltam ~12 min" / "falta menos de 1 min"
+fn eta(secs: f64) -> String {
+    let min = (secs / 60.0).round() as u64;
+    match min {
+        0 => "falta menos de 1 min".into(),
+        1..60 => format!("faltam ~{min} min"),
+        _ => format!("faltam ~{}h{:02}", min / 60, min % 60),
+    }
+}
+
+/// "~850 MB" / "~2,3 GB"
+fn size(bytes: f64) -> String {
+    let mb = bytes / 1e6;
+    if mb < 1000.0 { format!("~{mb:.0} MB") } else { format!("~{:.1} GB", mb / 1000.0).replace('.', ",") }
 }
 
 fn set(state: &Mutex<State>, msg: String, progress: f64) {
@@ -205,18 +231,22 @@ fn dirs_videos() -> PathBuf {
 }
 
 fn convert(input: &Path, state: &Mutex<State>, cancel: &AtomicBool) -> Result<PathBuf, String> {
+    log(state, &format!("Entrada: {}", input.display()));
     let (title, duration) = longest_title(input)
         .ok_or("Não consegui ler isso como DVD.\nUse uma ISO de DVD, uma pasta VIDEO_TS ou um disco no leitor.")?;
     let out = output_path(input);
+    log(state, &format!("Título mais longo: {title} ({:.0} min)", duration / 60.0));
     set(state, format!("Analisando o tipo de gravação (título {title})…"), 0.0);
     let (kind, deint) = detect(input, title, duration);
+    log(state, &format!("Tipo de gravação: {kind}"));
     let (enc, pre, tail, enc_args) = pick_encoder();
+    log(state, &format!("Encoder: {enc}"));
     let filter = format!("{deint},{SCALE}{tail}");
     let kind = format!("{kind}, {enc}");
     set(state, format!("Convertendo título {title} ({:.0} min, {kind})…", duration / 60.0), 0.0);
 
-    let mut child = tool("ffmpeg")
-        .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-nostats", "-progress", "pipe:1"])
+    let mut cmd = tool("ffmpeg");
+    cmd.args(["-hide_banner", "-loglevel", "warning", "-nostdin", "-nostats", "-progress", "pipe:1"])
         .args(*pre)
         .args(["-f", "dvdvideo", "-title", &title.to_string(), "-i"])
         .arg(input)
@@ -225,29 +255,46 @@ fn convert(input: &Path, state: &Mutex<State>, cancel: &AtomicBool) -> Result<Pa
         .args(["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"])
         .arg(&out)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("ffmpeg não encontrado ({e}). Instale o ffmpeg."))?;
+        .stderr(Stdio::piped());
+    log(state, &format!("$ {cmd:?}"));
+    let mut child = cmd.spawn().map_err(|e| format!("ffmpeg não encontrado ({e}). Instale o ffmpeg."))?;
 
-    let mut stderr = child.stderr.take().unwrap();
-    let errs = std::thread::spawn(move || {
-        let mut s = String::new();
-        stderr.read_to_string(&mut s).ok();
-        s
+    let (stdout, stderr) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+    let started = std::time::Instant::now();
+    let mut errs = Vec::new();
+    std::thread::scope(|sc| {
+        // avisos/erros do ffmpeg vão pro log na hora
+        let reader = sc.spawn(|| BufReader::new(stderr).lines().map_while(Result::ok).inspect(|l| log(state, l)).collect());
+        let (mut frame, mut fps, mut speed, mut p, mut bytes) = (String::new(), String::new(), String::new(), 0.0, 0.0);
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if cancel.load(Ordering::SeqCst) {
+                child.kill().ok();
+                break;
+            }
+            let Some((k, v)) = line.split_once('=') else { continue };
+            match k {
+                "frame" => frame = v.into(),
+                "fps" => fps = v.into(),
+                "speed" => speed = v.trim().into(),
+                "total_size" => bytes = v.parse().unwrap_or(bytes),
+                "out_time_us" => {
+                    p = v.parse::<f64>().map_or(p, |us| (us / 1e6 / duration).clamp(0.0, 1.0));
+                    // ritmo real até agora; só a partir de 1% pra não chutar
+                    let left = if p > 0.01 {
+                        format!("\n{}, arquivo final {}", eta(started.elapsed().as_secs_f64() * (1.0 - p) / p), size(bytes / p))
+                    } else {
+                        String::new()
+                    };
+                    set(state, format!("Convertendo título {title} ({kind})… {:.0}%{left}", p * 100.0), p);
+                }
+                "progress" => log(state, &format!("{:5.1}%  frame={frame}  fps={fps}  velocidade={speed}", p * 100.0)),
+                _ => {}
+            }
+        }
+        errs = reader.join().unwrap_or_default();
     });
-
-    for line in BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok) {
-        if cancel.load(Ordering::SeqCst) {
-            child.kill().ok();
-            break;
-        }
-        if let Some(us) = line.strip_prefix("out_time_us=").and_then(|v| v.parse::<f64>().ok()) {
-            let p = (us / 1e6 / duration).clamp(0.0, 1.0);
-            set(state, format!("Convertendo título {title} ({kind})… {:.0}%", p * 100.0), p);
-        }
-    }
     let status = child.wait().map_err(|e| e.to_string())?;
-    let errs = errs.join().unwrap_or_default();
+    log(state, &format!("Tempo total: {:.0} s", started.elapsed().as_secs_f64()));
 
     if cancel.load(Ordering::SeqCst) {
         std::fs::remove_file(&out).ok();
@@ -255,8 +302,7 @@ fn convert(input: &Path, state: &Mutex<State>, cancel: &AtomicBool) -> Result<Pa
     }
     if !status.success() {
         std::fs::remove_file(&out).ok();
-        let tail: Vec<&str> = errs.lines().rev().take(3).collect();
-        return Err(format!("Falhou:\n{}", tail.into_iter().rev().collect::<Vec<_>>().join("\n")));
+        return Err(format!("Falhou:\n{}", errs[errs.len().saturating_sub(3)..].join("\n")));
     }
     Ok(out)
 }
@@ -300,9 +346,19 @@ fn main() {
     status.set_align(Align::Inside | Align::Wrap | Align::Center);
     let mut cancel = Button::new(20, 296, 120, 30, "Cancelar");
     let mut open = Button::new(150, 296, 200, 30, "Abrir pasta do vídeo");
-    for b in [&mut iso, &mut dir, &mut drive, &mut cancel, &mut open] {
+    let mut logbtn = Button::new(380, 296, 120, 30, "Ver log ▾");
+    for b in [&mut iso, &mut dir, &mut drive, &mut cancel, &mut open, &mut logbtn] {
         style(b);
     }
+    let mut logbuf = TextBuffer::default();
+    let mut logview = TextDisplay::new(20, 340, 480, 250, "");
+    logview.set_buffer(logbuf.clone());
+    logview.set_frame(FrameType::RFlatBox);
+    logview.set_color(fill);
+    logview.set_text_color(Color::from_rgb(190, 190, 190));
+    logview.set_text_font(Font::Courier);
+    logview.set_text_size(12);
+    logview.hide();
     win.end();
     win.make_resizable(false);
     win.show();
@@ -339,6 +395,19 @@ fn main() {
         }
     });
 
+    let (mut w, mut lv) = (win.clone(), logview.clone());
+    logbtn.set_callback(move |b| {
+        if lv.visible() {
+            lv.hide();
+            w.set_size(520, 340);
+            b.set_label("Ver log ▾");
+        } else {
+            w.set_size(520, 605);
+            lv.show();
+            b.set_label("Ocultar log ▴");
+        }
+    });
+
     let sh = shared.clone();
     let mut d = drop.clone();
     win.handle(move |_, ev| match ev {
@@ -364,8 +433,18 @@ fn main() {
     });
 
     // o worker chama app::awake() a cada mudança; aqui só espelha o estado nos widgets
+    let mut shown = 0; // bytes do log já copiados pro painel
     while app.wait() {
         let s = shared.0.lock().unwrap();
+        if s.log.len() < shown {
+            logbuf.set_text(""); // nova conversão zerou o log
+            shown = 0;
+        }
+        if s.log.len() > shown {
+            logbuf.append(&s.log[shown..]);
+            shown = s.log.len();
+            logview.scroll(logview.count_lines(0, logbuf.length(), true), 0);
+        }
         bar.set_value(s.progress);
         bar.set_label(&format!("{:.0}%", s.progress * 100.0));
         status.set_label(&s.msg);
@@ -398,6 +477,27 @@ mod tests {
         assert_eq!(classify(&report([601, 200, 200], [1001, 0, 0])).0, "filme telecinado (3:2)");
         assert_eq!(classify(&report([1990, 5, 5], [1900, 0, 100])).0, "entrelaçado");
         assert_eq!(classify("").0, "entrelaçado");
+    }
+
+    /// Conversão real: DVD=/caminho cargo test --release -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn real_dvd() {
+        let state = Mutex::new(State::default());
+        let out = convert(Path::new(&std::env::var("DVD").unwrap()), &state, &AtomicBool::new(false));
+        let s = state.lock().unwrap();
+        println!("{}\nÚLTIMA MSG: {}", s.log, s.msg);
+        let out = out.unwrap();
+        println!("SAÍDA: {} ({} MB)", out.display(), std::fs::metadata(&out).unwrap().len() / 1_000_000);
+    }
+
+    #[test]
+    fn estimates() {
+        assert_eq!(eta(20.0), "falta menos de 1 min");
+        assert_eq!(eta(12.0 * 60.0), "faltam ~12 min");
+        assert_eq!(eta(65.0 * 60.0), "faltam ~1h05");
+        assert_eq!(size(850e6), "~850 MB");
+        assert_eq!(size(2.34e9), "~2,3 GB");
     }
 
     #[test]
