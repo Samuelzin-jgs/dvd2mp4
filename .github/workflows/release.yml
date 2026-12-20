@@ -41,7 +41,9 @@ jobs:
           else
             # nenhum ffmpeg pronto pra Mac lê DVD: compila um estático (~20 min)
             brew install nasm pkg-config
-            cd .. && ci/ffmpeg-macos.sh pkg && cd ff
+            cd ..
+            ci/ffmpeg-macos.sh pkg
+            cd ff
           fi
           cd ../pkg && chmod +x ff* && ls -la
           # sem o demuxer dvdvideo o app não serve pra nada: falha aqui em vez de publicar quebrado

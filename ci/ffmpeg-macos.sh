@@ -18,6 +18,8 @@ git clone -q --depth 1 -b stable https://code.videolan.org/videolan/x264.git
 (cd x264 && ./configure --prefix="$P" --enable-static --enable-pic --disable-cli && make -j"$J" install)
 
 get https://bitbucket.org/multicoreware/x265_git/downloads/x265_4.1.tar.gz z
+# x265 4.1 ainda pede comportamento OLD de políticas que o CMake 4 removeu
+perl -i -pe 's/^\s*cmake_policy\(SET CMP00(25|54) OLD\)//' x265_4.1/source/CMakeLists.txt
 (cd x265_4.1/build && cmake ../source -DCMAKE_INSTALL_PREFIX="$P" -DENABLE_SHARED=OFF -DENABLE_CLI=OFF -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 && make -j"$J" install)
 
 git clone -q --depth 1 -b v3.0.2 https://gitlab.com/AOMediaCodec/SVT-AV1.git
