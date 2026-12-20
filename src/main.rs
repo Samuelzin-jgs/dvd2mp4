@@ -22,6 +22,40 @@ fn scale(h: u32) -> String {
     format!("scale='trunc({h}*dar/2)*2':{h}:flags=lanczos,setsar=1,fps=60000/1001")
 }
 
+const BWDIF: &str = "bwdif=mode=send_field:deint=all";
+
+/// Desentrelaçamento entrelaçado na placa de vídeo. CUDA só com o NVENC: os quadros vão da placa direto
+/// pro encoder. Vulkan serve pra qualquer placa e devolve os quadros pra CPU antes do encoder.
+/// (nome, args antes do -i, filtro completo, quadros terminam em CUDA)
+fn gpu_deint(enc: &str, h: u32, tail: &str) -> Vec<(&'static str, &'static [&'static str], String, bool)> {
+    let w = format!("w='trunc({h}*dar/2)*2':h={h}");
+    let mut v = Vec::new();
+    if enc == "NVIDIA" {
+        let f = format!("hwupload_cuda,bwdif_cuda=mode=send_field:deint=all,scale_cuda={w}:interp_algo=lanczos,setsar=1,fps=60000/1001");
+        v.push(("CUDA", &["-init_hw_device", "cuda=gpu", "-filter_hw_device", "gpu"][..], f, true));
+    }
+    // VAAPI já usa o próprio dispositivo pro hwupload do encoder; misturar com Vulkan não dá
+    if enc != "VAAPI" {
+        let f = format!("format=yuv420p,hwupload,bwdif_vulkan=mode=send_field:deint=all,scale_vulkan={w},hwdownload,format=yuv420p,setsar=1,fps=60000/1001{tail}");
+        v.push(("Vulkan", &["-init_hw_device", "vulkan=vk", "-filter_hw_device", "vk"][..], f, false));
+    }
+    v
+}
+
+/// Sem `-pix_fmt yuv420p`: com quadros CUDA o ffmpeg tentaria converter na CPU e falharia.
+fn without_pix_fmt(args: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut it = args.into_iter();
+    while let Some(a) = it.next() {
+        if a == "-pix_fmt" {
+            it.next();
+        } else {
+            out.push(a);
+        }
+    }
+    out
+}
+
 /// Os bitrates da tabela ENCODERS são pra 1440p; escala na mesma proporção da recomendação do YouTube.
 fn scale_rates(args: &[&str], yt_mbps: f64) -> Vec<String> {
     let f = yt_mbps / 24.0;
@@ -88,6 +122,22 @@ fn works((_, _, pre, tail, args): &Enc) -> bool {
         .args(*pre)
         .args(["-f", "lavfi", "-i", "color=s=2560x1440:r=60000/1001:d=0.2", "-vf", &format!("format=yuv420p{tail}")])
         .args(*args)
+        .args(["-f", "null", "-"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Teste rápido da cadeia de filtros acelerada + encoder com um vídeo entrelaçado sintético de DVD.
+fn works_with(dpre: &[&str], pre: &[&str], filter: &str, enc_args: &[String], cuda: bool) -> bool {
+    let enc_args = if cuda { without_pix_fmt(enc_args.to_vec()) } else { enc_args.to_vec() };
+    tool("ffmpeg")
+        .args(["-v", "error", "-nostdin"])
+        .args(dpre)
+        .args(pre)
+        .args(["-f", "lavfi", "-i", "testsrc2=s=720x480:r=30000/1001:d=0.3,setsar=8/9,setfield=tff", "-vf", filter])
+        .args(&enc_args)
         .args(["-f", "null", "-"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -204,9 +254,11 @@ fn tool(name: &str) -> Command {
 }
 
 /// Duração (s) de um título, ou None se o título não existe.
-fn title_duration(input: &Path, title: u32) -> Option<f64> {
+/// `preindex` lê o título inteiro: duração exata mesmo quando o IFO do DVD mente (ex.: 631 s num título de 762 s).
+fn title_duration(input: &Path, title: u32, preindex: bool) -> Option<f64> {
     let out = tool("ffprobe")
-        .args(["-v", "error", "-f", "dvdvideo", "-title", &title.to_string(), "-i"])
+        .args(["-v", "error", "-f", "dvdvideo", "-preindex", if preindex { "1" } else { "0" }])
+        .args(["-title", &title.to_string(), "-i"])
         .arg(input)
         .args(["-show_entries", "format=duration", "-of", "csv=p=0"])
         .output()
@@ -239,7 +291,7 @@ fn classify(idet: &str) -> (&'static str, &'static str) {
     } else if tff + bff + prog > 0.0 && inter < 0.03 {
         ("progressivo", "null")
     } else {
-        ("entrelaçado", "bwdif=mode=send_field:deint=all")
+        ("entrelaçado", BWDIF)
     }
 }
 
@@ -257,7 +309,7 @@ fn detect(input: &Path, title: u32, duration: f64) -> (&'static str, &'static st
 /// O filme costuma ser o título mais longo; o título 1 às vezes é só uma vinheta.
 fn longest_title(input: &Path) -> Option<(u32, f64)> {
     (1..=99)
-        .map_while(|t| title_duration(input, t).map(|d| (t, d)))
+        .map_while(|t| title_duration(input, t, false).map(|d| (t, d)))
         .max_by(|a, b| a.1.total_cmp(&b.1))
 }
 
@@ -304,6 +356,8 @@ fn convert(input: &Path, state: &Mutex<State>, cancel: &AtomicBool) -> Result<Pa
     log(state, &format!("Entrada: {}", input.display()));
     let (title, duration) = longest_title(input)
         .ok_or("Não consegui ler isso como DVD.\nUse uma ISO de DVD, uma pasta VIDEO_TS ou um disco no leitor.")?;
+    // no leitor físico o preindex leria o disco inteiro (minutos); em ISO/pasta custa menos de 1 s
+    let duration = if input.starts_with("/dev") { duration } else { title_duration(input, title, true).unwrap_or(duration) };
     let out = output_path(input, &FORMATS[fmt].to_lowercase());
     log(state, &format!("Título mais longo: {title} ({:.0} min)", duration / 60.0));
     set(state, format!("Analisando o tipo de gravação (título {title})…"), 0.0);
@@ -311,17 +365,32 @@ fn convert(input: &Path, state: &Mutex<State>, cancel: &AtomicBool) -> Result<Pa
     log(state, &format!("Tipo de gravação: {kind}"));
     let choice = *ENC_CHOICE.lock().unwrap();
     let (_, enc, pre, tail, enc_args) = pick_encoder(codec, choice)?;
-    let enc = format!("{} {enc}", CODECS[codec]);
-    log(state, &format!("Encoder: {enc}"));
+    log(state, &format!("Encoder: {} {enc}", CODECS[codec]));
     let (height, yt_mbps) = RESOLUTIONS[RES.load(Ordering::SeqCst)];
-    let enc_args = scale_rates(enc_args, yt_mbps);
+    let mut enc_args = scale_rates(enc_args, yt_mbps);
     log(state, &format!("Resolução: {height}p"));
-    let filter = format!("{deint},{}{tail}", scale(height));
-    let kind = format!("{kind}, {enc}, {height}p");
+    // entrelaçado: tenta desentrelaçar na placa de vídeo; filme/progressivo e plano B ficam na CPU
+    let gpu = if deint == BWDIF {
+        gpu_deint(enc, height, tail).into_iter().find(|(_, dpre, f, cuda)| works_with(dpre, pre, f, &enc_args, *cuda))
+    } else {
+        None
+    };
+    let (dname, dpre, filter) = match gpu {
+        Some((n, dpre, f, cuda)) => {
+            if cuda {
+                enc_args = without_pix_fmt(enc_args);
+            }
+            (n, dpre, f)
+        }
+        None => ("CPU", &[][..], format!("{deint},{}{tail}", scale(height))),
+    };
+    log(state, &format!("Desentrelaçamento/escala: {dname}"));
+    let kind = format!("{kind}, {} {enc}, {height}p", CODECS[codec]);
     set(state, format!("Convertendo título {title} ({:.0} min, {kind})…", duration / 60.0), 0.0);
 
     let mut cmd = tool("ffmpeg");
     cmd.args(["-hide_banner", "-loglevel", "warning", "-nostdin", "-nostats", "-progress", "pipe:1"])
+        .args(dpre)
         .args(*pre)
         .args(["-f", "dvdvideo", "-title", &title.to_string(), "-i"])
         .arg(input)
@@ -675,6 +744,14 @@ mod tests {
         apply_settings("9\nlixo\n1\nPlacaInexistente\n"); // inválidos mantêm o que estava
         assert_eq!(settings_text(), "1\n0\n1\nCPU\n");
         apply_settings("0\n2\n0\nAutomático\n");
+    }
+
+    #[test]
+    fn cuda_drops_pix_fmt() {
+        let a = ["-c:v", "h264_nvenc", "-pix_fmt", "yuv420p", "-cq", "19"].map(String::from).to_vec();
+        assert_eq!(without_pix_fmt(a), ["-c:v", "h264_nvenc", "-cq", "19"]);
+        assert!(gpu_deint("VAAPI", 1440, "").is_empty());
+        assert_eq!(gpu_deint("NVIDIA", 1440, "")[0].0, "CUDA");
     }
 
     #[test]

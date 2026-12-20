@@ -2,6 +2,7 @@ name: release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch: # rodar à mão testa as 6 builds sem publicar
 permissions:
   contents: write
 
@@ -15,8 +16,8 @@ jobs:
           - { name: linux-arm64,    os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, ff: btbn, ffname: linuxarm64 }
           - { name: windows-x86_64, os: windows-latest,   target: x86_64-pc-windows-msvc,    ff: btbn, ffname: win64 }
           - { name: windows-arm64,  os: windows-11-arm,   target: aarch64-pc-windows-msvc,   ff: btbn, ffname: winarm64 }
-          - { name: macos-x86_64,   os: macos-latest,     target: x86_64-apple-darwin,       ff: riedl, ffname: amd64 }
-          - { name: macos-arm64,    os: macos-latest,     target: aarch64-apple-darwin,      ff: riedl, ffname: arm64 }
+          - { name: macos-x86_64,   os: macos-15-intel,   target: x86_64-apple-darwin,       ff: build }
+          - { name: macos-arm64,    os: macos-latest,     target: aarch64-apple-darwin,      ff: build }
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -38,24 +39,30 @@ jobs:
             if [ "$RUNNER_OS" = Windows ]; then curl -fsSL -o f.zip $base.zip && 7z x -y f.zip >/dev/null; else curl -fsSL $base.tar.xz | tar xJ; fi
             find . -path '*/bin/ff*' \( -name ffmpeg -o -name ffprobe -o -name ffmpeg.exe -o -name ffprobe.exe \) -exec cp {} ../pkg/ \;
           else
-            for t in ffmpeg ffprobe; do
-              curl -fsSL -o $t.zip https://ffmpeg.martin-riedl.de/redirect/latest/macos/${{ matrix.ffname }}/release/$t.zip
-              unzip -o -q $t.zip -d ../pkg
-            done
+            # nenhum ffmpeg pronto pra Mac lê DVD: compila um estático (~20 min)
+            brew install nasm pkg-config
+            cd .. && ci/ffmpeg-macos.sh pkg && cd ff
           fi
           cd ../pkg && chmod +x ff* && ls -la
           # sem o demuxer dvdvideo o app não serve pra nada: falha aqui em vez de publicar quebrado
-          ./ffmpeg -hide_banner -h demuxer=dvdvideo | grep -q title
+          # (saída em arquivo: grep -q num pipe com pipefail pode falhar por SIGPIPE)
+          ./ffmpeg -hide_banner -h demuxer=dvdvideo > ../demux.txt; grep -q title ../demux.txt
+          ./ffmpeg -hide_banner -encoders > ../enc.txt
           # encoders de CPU são o plano B de cada codec; no Mac o VideoToolbox é a "placa de vídeo"
           need="libx264 libx265 libsvtav1"
           [ "$RUNNER_OS" = macOS ] && need="$need h264_videotoolbox hevc_videotoolbox"
-          for e in $need; do ./ffmpeg -hide_banner -encoders | grep -q " $e " || { echo "ffmpeg sem $e"; exit 1; }; done
+          for e in $need; do grep -q " $e " ../enc.txt || { echo "ffmpeg sem $e"; exit 1; }; done
 
       - name: empacotar
         run: |
           cp target/${{ matrix.target }}/release/dvd2mp4* pkg/ && rm -f pkg/*.d pkg/*.pdb
           cp LEIA-ME.txt pkg/
           if [ "$RUNNER_OS" = Windows ]; then 7z a dvd2mp4-${{ matrix.name }}.zip ./pkg/*; else (cd pkg && zip -q ../dvd2mp4-${{ matrix.name }}.zip *); fi
-      - uses: softprops/action-gh-release@v2
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dvd2mp4-${{ matrix.name }}
+          path: dvd2mp4-${{ matrix.name }}.zip
+      - if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
         with:
           files: dvd2mp4-${{ matrix.name }}.zip

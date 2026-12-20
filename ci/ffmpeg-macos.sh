@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# ffmpeg estático pro Mac com leitura de DVD. Nenhuma build pronta (martin-riedl, Homebrew)
+# tem o demuxer dvdvideo (libdvdnav), então compila tudo aqui. Uso: ci/ffmpeg-macos.sh <pasta-saída>
+set -euxo pipefail
+OUT=$(cd "$1" && pwd)
+P=$PWD/ffprefix
+mkdir -p "$P" src && cd src
+export MACOSX_DEPLOYMENT_TARGET=11.0 PKG_CONFIG_PATH=$P/lib/pkgconfig CFLAGS="-I$P/include" LDFLAGS="-L$P/lib"
+J=$(sysctl -n hw.ncpu)
+get() { curl -fsSL "$1" | tar x${2:-J}; }
+
+get https://download.videolan.org/pub/videolan/libdvdread/6.1.3/libdvdread-6.1.3.tar.bz2 j
+(cd libdvdread-6.1.3 && ./configure --prefix="$P" --disable-shared --enable-static && make -j"$J" install)
+get https://download.videolan.org/pub/videolan/libdvdnav/6.1.1/libdvdnav-6.1.1.tar.bz2 j
+(cd libdvdnav-6.1.1 && ./configure --prefix="$P" --disable-shared --enable-static && make -j"$J" install)
+
+git clone -q --depth 1 -b stable https://code.videolan.org/videolan/x264.git
+(cd x264 && ./configure --prefix="$P" --enable-static --enable-pic --disable-cli && make -j"$J" install)
+
+get https://bitbucket.org/multicoreware/x265_git/downloads/x265_4.1.tar.gz z
+(cd x265_4.1/build && cmake ../source -DCMAKE_INSTALL_PREFIX="$P" -DENABLE_SHARED=OFF -DENABLE_CLI=OFF -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 && make -j"$J" install)
+
+git clone -q --depth 1 -b v3.0.2 https://gitlab.com/AOMediaCodec/SVT-AV1.git
+(cd SVT-AV1/Build && cmake .. -DCMAKE_INSTALL_PREFIX="$P" -DBUILD_SHARED_LIBS=OFF -DBUILD_APPS=OFF -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 && make -j"$J" install)
+
+get https://ffmpeg.org/releases/ffmpeg-8.0.tar.xz
+cd ffmpeg-8.0
+# --disable-* evitam pegar dylibs do Homebrew do runner, que não existem no Mac do usuário
+./configure --prefix="$P" --pkg-config-flags=--static --extra-cflags="-I$P/include" --extra-ldflags="-L$P/lib" \
+  --enable-gpl --enable-static --disable-shared --disable-ffplay --disable-doc --disable-debug \
+  --enable-libx264 --enable-libx265 --enable-libsvtav1 --enable-libdvdnav --enable-libdvdread --enable-videotoolbox \
+  --disable-lzma --disable-sdl2 --disable-xlib --disable-libxcb --disable-iconv
+make -j"$J"
+cp ffmpeg ffprobe "$OUT/"
+
+# só bibliotecas do sistema podem aparecer; qualquer /opt/homebrew ou /usr/local quebraria no Mac do usuário
+for b in "$OUT/ffmpeg" "$OUT/ffprobe"; do
+  otool -L "$b"
+  ! otool -L "$b" | tail -n +2 | grep -vE '^\s+(/usr/lib/|/System/)'
+done
