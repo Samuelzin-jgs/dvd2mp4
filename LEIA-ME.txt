@@ -1,0 +1,13 @@
+DVD para MP4 (1440p, 59,94 fps)
+
+1. Extraia o zip numa pasta (deixe o ffmpeg e o ffprobe junto do programa).
+2. Abra o dvd2mp4.
+3. Arraste uma ISO ou a pasta do DVD para a janela (ou clique em Abrir ISO / Abrir pasta).
+   Para um disco no leitor: Abrir pasta e escolha o drive do DVD.
+4. O MP4 é salvo ao lado da ISO/pasta.
+
+macOS: na primeira vez, clique com o botão direito > Abrir. Se o Mac bloquear o ffmpeg,
+rode no Terminal, dentro da pasta extraída:  xattr -dr com.apple.quarantine .
+
+DVDs com proteção (CSS) precisam de libdvdcss; sem ela a conversão falha.
+O ffmpeg incluso é GPL: https://ffmpeg.org (código-fonte em https://github.com/FFmpeg/FFmpeg).

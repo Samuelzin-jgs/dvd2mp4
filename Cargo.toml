@@ -1,0 +1,11 @@
+[package]
+name = "dvd2mp4"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+eframe = "0.38"
+rfd = "0.15"
+
+[profile.release]
+strip = true
