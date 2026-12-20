@@ -1,4 +1,4 @@
-DVD para MP4 (1080p, 59,94 fps)
+DVD para MP4 (1440p, 59,94 fps)
 
 1. Extraia o zip numa pasta (deixe o ffmpeg e o ffprobe junto do programa).
 2. Abra o dvd2mp4.

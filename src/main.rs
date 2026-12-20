@@ -1,4 +1,4 @@
-// DVD → MP4 1080p 59,94fps. Toda a conversão é feita pelo ffmpeg (demuxer dvdvideo).
+// DVD → MP4 1440p 59,94fps. Toda a conversão é feita pelo ffmpeg (demuxer dvdvideo).
 #![windows_subsystem = "windows"]
 use fltk::{app, button::Button, dialog, enums::{Align, Color, Event, FrameType}, frame::Frame, misc::Progress, prelude::*, window::Window};
 use std::io::{BufRead, BufReader, Read};
@@ -8,8 +8,39 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 const DRIVE: &str = "/dev/sr0";
-// Escala pra 1080 de altura respeitando o DAR do DVD (4:3 → 1440, 16:9 → 1920) e fixa 59,94fps.
-const SCALE: &str = "scale='trunc(1080*dar/2)*2':1080:flags=lanczos,setsar=1,fps=60000/1001";
+// Escala pra 1440 de altura respeitando o DAR do DVD (4:3 → 1920, 16:9 → 2560) e fixa 59,94fps.
+const SCALE: &str = "scale='trunc(1440*dar/2)*2':1440:flags=lanczos,setsar=1,fps=60000/1001";
+
+/// (nome, args antes do -i, sufixo do filtro, args do encoder)
+type Enc = (&'static str, &'static [&'static str], &'static str, &'static [&'static str]);
+// Placa de vídeo primeiro: em PC comum é bem mais rápido que a CPU. x264 no fim sempre funciona.
+const ENCODERS: &[Enc] = &[
+    ("NVIDIA", &[], "", &["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "19", "-b:v", "0", "-pix_fmt", "yuv420p"]),
+    ("Intel", &[], "", &["-c:v", "h264_qsv", "-preset", "faster", "-global_quality", "20", "-pix_fmt", "nv12"]),
+    ("AMD", &[], "", &["-c:v", "h264_amf", "-quality", "speed", "-rc", "cqp", "-qp_i", "18", "-qp_p", "20", "-qp_b", "22", "-pix_fmt", "yuv420p"]),
+    ("Apple", &[], "", &["-c:v", "h264_videotoolbox", "-b:v", "30M", "-pix_fmt", "yuv420p"]),
+    ("VAAPI", &["-vaapi_device", "/dev/dri/renderD128"], ",format=nv12,hwupload", &["-c:v", "h264_vaapi", "-qp", "20"]),
+    ("CPU", &[], "", &["-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p"]),
+];
+
+/// Primeiro encoder que consegue gerar 1440p60 nesta máquina (teste de 0,2 s).
+fn pick_encoder() -> &'static Enc {
+    ENCODERS
+        .iter()
+        .find(|(_, pre, tail, args)| {
+            tool("ffmpeg")
+                .args(["-v", "error", "-nostdin"])
+                .args(*pre)
+                .args(["-f", "lavfi", "-i", "color=s=2560x1440:r=60000/1001:d=0.2", "-vf", &format!("format=yuv420p{tail}")])
+                .args(*args)
+                .args(["-f", "null", "-"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        })
+        .unwrap_or(&ENCODERS[ENCODERS.len() - 1])
+}
 
 #[derive(Default)]
 struct State {
@@ -179,15 +210,18 @@ fn convert(input: &Path, state: &Mutex<State>, cancel: &AtomicBool) -> Result<Pa
     let out = output_path(input);
     set(state, format!("Analisando o tipo de gravação (título {title})…"), 0.0);
     let (kind, deint) = detect(input, title, duration);
-    let filter = format!("{deint},{SCALE}");
+    let (enc, pre, tail, enc_args) = pick_encoder();
+    let filter = format!("{deint},{SCALE}{tail}");
+    let kind = format!("{kind}, {enc}");
     set(state, format!("Convertendo título {title} ({:.0} min, {kind})…", duration / 60.0), 0.0);
 
     let mut child = tool("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-nostats", "-progress", "pipe:1"])
+        .args(*pre)
         .args(["-f", "dvdvideo", "-title", &title.to_string(), "-i"])
         .arg(input)
         .args(["-map", "0:v:0", "-map", "0:a:0?", "-vf", &filter])
-        .args(["-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p"])
+        .args(*enc_args)
         .args(["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"])
         .arg(&out)
         .stdout(Stdio::piped())
@@ -246,7 +280,7 @@ fn main() {
     let shared: Shared = Default::default();
 
     let mut win = Window::default().with_size(520, 340).with_label("DVD para MP4");
-    let mut title = Frame::new(0, 12, 520, 34, "DVD → MP4 (1080p, 59,94 fps)");
+    let mut title = Frame::new(0, 12, 520, 34, "DVD → MP4 (1440p, 59,94 fps)");
     title.set_label_size(20);
     title.set_label_color(Color::White);
     let mut drop = Frame::new(20, 55, 480, 90, "Arraste aqui uma ISO ou pasta do DVD");
