@@ -1,6 +1,6 @@
 // DVD → MP4 1440p 59,94fps. Toda a conversão é feita pelo ffmpeg (demuxer dvdvideo).
 #![windows_subsystem = "windows"]
-use eframe::egui;
+use fltk::{app, button::Button, dialog, enums::{Align, Color, Event, FrameType}, frame::Frame, misc::Progress, prelude::*, window::Window};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -14,44 +14,57 @@ const SCALE: &str = "scale='trunc(1440*dar/2)*2':1440:flags=lanczos,setsar=1,fps
 #[derive(Default)]
 struct State {
     msg: String,
-    progress: f32,
+    progress: f64,
     running: bool,
     output: Option<PathBuf>,
 }
 
-#[derive(Default)]
-struct App {
-    state: Arc<Mutex<State>>,
-    cancel: Arc<AtomicBool>,
-}
+type Shared = (Arc<Mutex<State>>, Arc<AtomicBool>);
 
-impl App {
-    fn start(&self, input: PathBuf, ctx: egui::Context) {
-        self.cancel.store(false, Ordering::SeqCst);
-        *self.state.lock().unwrap() = State { msg: "Lendo o DVD…".into(), running: true, ..Default::default() };
-        let (state, cancel) = (self.state.clone(), self.cancel.clone());
-        std::thread::spawn(move || {
-            let result = convert(&input, &state, &cancel, &ctx);
-            let mut s = state.lock().unwrap();
-            s.running = false;
-            match result {
-                Ok(out) => {
-                    s.progress = 1.0;
-                    s.msg = format!("Pronto! Salvo em:\n{}", out.display());
-                    s.output = Some(out);
-                }
-                Err(e) => s.msg = e,
-            }
-            ctx.request_repaint();
-        });
+fn start(input: PathBuf, (state, cancel): &Shared) {
+    if state.lock().unwrap().running {
+        return;
     }
+    cancel.store(false, Ordering::SeqCst);
+    *state.lock().unwrap() = State { msg: "Lendo o DVD…".into(), running: true, ..Default::default() };
+    let (state, cancel) = (state.clone(), cancel.clone());
+    std::thread::spawn(move || {
+        let result = convert(&input, &state, &cancel);
+        let mut s = state.lock().unwrap();
+        s.running = false;
+        match result {
+            Ok(out) => {
+                s.progress = 1.0;
+                s.msg = format!("Pronto! Salvo em:\n{}", out.display());
+                s.output = Some(out);
+            }
+            Err(e) => s.msg = e,
+        }
+        app::awake();
+    });
 }
 
-fn set(state: &Mutex<State>, ctx: &egui::Context, msg: String, progress: f32) {
+fn set(state: &Mutex<State>, msg: String, progress: f64) {
     let mut s = state.lock().unwrap();
     s.msg = msg;
     s.progress = progress;
-    ctx.request_repaint();
+    app::awake();
+}
+
+/// Caminho a partir do que o arrastar entrega: uma URI file:// (Linux) ou caminho puro, um por linha.
+fn dropped_path(text: &str) -> Option<PathBuf> {
+    let line = text.lines().next()?.trim();
+    let raw = line.strip_prefix("file://").unwrap_or(line).as_bytes();
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        let hex = raw.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok());
+        match (raw[i], hex) {
+            (b'%', Some(b)) => (out.push(b), i += 3),
+            (c, _) => (out.push(c), i += 1),
+        };
+    }
+    (!out.is_empty()).then(|| PathBuf::from(String::from_utf8_lossy(&out).into_owned()))
 }
 
 /// ffmpeg/ffprobe que vêm junto no zip da release; senão o do PATH.
@@ -160,14 +173,14 @@ fn dirs_videos() -> PathBuf {
         .unwrap_or(home)
 }
 
-fn convert(input: &Path, state: &Mutex<State>, cancel: &AtomicBool, ctx: &egui::Context) -> Result<PathBuf, String> {
+fn convert(input: &Path, state: &Mutex<State>, cancel: &AtomicBool) -> Result<PathBuf, String> {
     let (title, duration) = longest_title(input)
         .ok_or("Não consegui ler isso como DVD.\nUse uma ISO de DVD, uma pasta VIDEO_TS ou um disco no leitor.")?;
     let out = output_path(input);
-    set(state, ctx, format!("Analisando o tipo de gravação (título {title})…"), 0.0);
+    set(state, format!("Analisando o tipo de gravação (título {title})…"), 0.0);
     let (kind, deint) = detect(input, title, duration);
     let filter = format!("{deint},{SCALE}");
-    set(state, ctx, format!("Convertendo título {title} ({:.0} min, {kind})…", duration / 60.0), 0.0);
+    set(state, format!("Convertendo título {title} ({:.0} min, {kind})…", duration / 60.0), 0.0);
 
     let mut child = tool("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-nostats", "-progress", "pipe:1"])
@@ -195,8 +208,8 @@ fn convert(input: &Path, state: &Mutex<State>, cancel: &AtomicBool, ctx: &egui::
             break;
         }
         if let Some(us) = line.strip_prefix("out_time_us=").and_then(|v| v.parse::<f64>().ok()) {
-            let p = (us / 1e6 / duration).clamp(0.0, 1.0) as f32;
-            set(state, ctx, format!("Convertendo título {title} ({kind})… {:.0}%", p * 100.0), p);
+            let p = (us / 1e6 / duration).clamp(0.0, 1.0);
+            set(state, format!("Convertendo título {title} ({kind})… {:.0}%", p * 100.0), p);
         }
     }
     let status = child.wait().map_err(|e| e.to_string())?;
@@ -214,79 +227,121 @@ fn convert(input: &Path, state: &Mutex<State>, cancel: &AtomicBool, ctx: &egui::
     Ok(out)
 }
 
-impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
-        let running = self.state.lock().unwrap().running;
-
-        if !running {
-            if let Some(p) = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf())) {
-                self.start(p, ctx.clone());
-            }
-        }
-
-        egui::CentralPanel::default().show(ui, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.add_space(16.0);
-                ui.heading("DVD → MP4 (1440p, 59,94 fps)");
-                ui.add_space(16.0);
-
-                ui.add_enabled_ui(!running, |ui| {
-                    let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
-                    egui::Frame::group(ui.style())
-                        .fill(if hovering { ui.visuals().selection.bg_fill } else { ui.visuals().faint_bg_color })
-                        .inner_margin(32.0)
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.label(egui::RichText::new("Arraste aqui uma ISO ou pasta do DVD").size(18.0));
-                        });
-                    ui.add_space(12.0);
-                    ui.horizontal(|ui| {
-                        let big = |t| egui::Button::new(egui::RichText::new(t).size(16.0));
-                        if ui.add(big("📀 Abrir ISO…")).clicked() {
-                            if let Some(p) = rfd::FileDialog::new().add_filter("ISO de DVD", &["iso", "ISO"]).pick_file() {
-                                self.start(p, ctx.clone());
-                            }
-                        }
-                        if ui.add(big("📁 Abrir pasta…")).clicked() {
-                            if let Some(p) = rfd::FileDialog::new().pick_folder() {
-                                self.start(p, ctx.clone());
-                            }
-                        }
-                        if Path::new(DRIVE).exists() && ui.add(big("💿 Ler do leitor de DVD")).clicked() {
-                            self.start(DRIVE.into(), ctx.clone());
-                        }
-                    });
-                });
-
-                ui.add_space(20.0);
-                let s = self.state.lock().unwrap();
-                if running || s.progress > 0.0 {
-                    ui.add(egui::ProgressBar::new(s.progress).show_percentage());
-                }
-                ui.label(&s.msg);
-                let out = s.output.clone();
-                drop(s);
-                if running && ui.button("Cancelar").clicked() {
-                    self.cancel.store(true, Ordering::SeqCst);
-                }
-                if let Some(dir) = out.as_deref().and_then(Path::parent) {
-                    if !running && ui.button("Abrir pasta do vídeo").clicked() {
-                        let opener = if cfg!(windows) { "explorer" } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
-                        Command::new(opener).arg(dir).spawn().ok();
-                    }
-                }
-            });
-        });
-    }
-}
-
-fn main() -> eframe::Result {
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([520.0, 340.0]).with_drag_and_drop(true),
-        ..Default::default()
+fn main() {
+    let app = app::App::default().with_scheme(app::Scheme::Gtk);
+    // tema escuro com as cores do egui
+    app::background(27, 27, 27);
+    app::background2(10, 10, 10);
+    app::foreground(210, 210, 210);
+    app::set_selection_color(0, 92, 128);
+    app::set_visible_focus(false);
+    let (fill, hover) = (Color::from_rgb(10, 10, 10), Color::from_rgb(0, 92, 128));
+    let style = |b: &mut Button| {
+        b.set_frame(FrameType::RFlatBox);
+        b.set_down_frame(FrameType::RFlatBox);
+        b.set_color(Color::from_rgb(60, 60, 60));
+        b.set_selection_color(Color::from_rgb(90, 90, 90));
+        b.set_label_size(15);
     };
-    eframe::run_native("DVD para MP4", options, Box::new(|_| Ok(Box::<App>::default())))
+    let shared: Shared = Default::default();
+
+    let mut win = Window::default().with_size(520, 340).with_label("DVD para MP4");
+    let mut title = Frame::new(0, 12, 520, 34, "DVD → MP4 (1440p, 59,94 fps)");
+    title.set_label_size(20);
+    title.set_label_color(Color::White);
+    let mut drop = Frame::new(20, 55, 480, 90, "Arraste aqui uma ISO ou pasta do DVD");
+    drop.set_frame(FrameType::RFlatBox);
+    drop.set_color(fill);
+    drop.set_label_size(17);
+    let mut iso = Button::new(20, 160, 150, 36, "📀 Abrir ISO…");
+    let mut dir = Button::new(180, 160, 150, 36, "📁 Abrir pasta…");
+    let mut drive = Button::new(340, 160, 160, 36, "💿 Ler do DVD");
+    let mut bar = Progress::new(20, 210, 480, 22, "");
+    bar.set_maximum(1.0);
+    bar.set_frame(FrameType::RFlatBox);
+    bar.set_color(Color::from_rgb(60, 60, 60));
+    bar.set_selection_color(hover);
+    bar.set_label_color(Color::White);
+    let mut status = Frame::new(20, 236, 480, 54, "");
+    status.set_align(Align::Inside | Align::Wrap | Align::Center);
+    let mut cancel = Button::new(20, 296, 120, 30, "Cancelar");
+    let mut open = Button::new(150, 296, 200, 30, "Abrir pasta do vídeo");
+    for b in [&mut iso, &mut dir, &mut drive, &mut cancel, &mut open] {
+        style(b);
+    }
+    win.end();
+    win.make_resizable(false);
+    win.show();
+
+    if !Path::new(DRIVE).exists() {
+        drive.hide();
+    }
+    let sh = shared.clone();
+    iso.set_callback(move |_| {
+        let mut c = dialog::NativeFileChooser::new(dialog::NativeFileChooserType::BrowseFile);
+        c.set_filter("ISO de DVD\t*.{iso,ISO}");
+        c.show();
+        if !c.filename().as_os_str().is_empty() {
+            start(c.filename(), &sh);
+        }
+    });
+    let sh = shared.clone();
+    dir.set_callback(move |_| {
+        let mut c = dialog::NativeFileChooser::new(dialog::NativeFileChooserType::BrowseDir);
+        c.show();
+        if !c.filename().as_os_str().is_empty() {
+            start(c.filename(), &sh);
+        }
+    });
+    let sh = shared.clone();
+    drive.set_callback(move |_| start(DRIVE.into(), &sh));
+    let flag = shared.1.clone();
+    cancel.set_callback(move |_| flag.store(true, Ordering::SeqCst));
+    let st = shared.0.clone();
+    open.set_callback(move |_| {
+        if let Some(d) = st.lock().unwrap().output.as_deref().and_then(Path::parent) {
+            let opener = if cfg!(windows) { "explorer" } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+            Command::new(opener).arg(d).spawn().ok();
+        }
+    });
+
+    let sh = shared.clone();
+    let mut d = drop.clone();
+    win.handle(move |_, ev| match ev {
+        Event::DndEnter | Event::DndDrag | Event::DndRelease => {
+            d.set_color(hover);
+            d.redraw();
+            true
+        }
+        Event::DndLeave => {
+            d.set_color(fill);
+            d.redraw();
+            true
+        }
+        Event::Paste => {
+            d.set_color(fill);
+            d.redraw();
+            if let Some(p) = dropped_path(&app::event_text()) {
+                start(p, &sh);
+            }
+            true
+        }
+        _ => false,
+    });
+
+    // o worker chama app::awake() a cada mudança; aqui só espelha o estado nos widgets
+    while app.wait() {
+        let s = shared.0.lock().unwrap();
+        bar.set_value(s.progress);
+        bar.set_label(&format!("{:.0}%", s.progress * 100.0));
+        status.set_label(&s.msg);
+        for b in [&mut iso, &mut dir, &mut drive] {
+            if s.running { b.deactivate() } else { b.activate() }
+        }
+        if s.running || s.progress > 0.0 { bar.show() } else { bar.hide() }
+        if s.running { cancel.show() } else { cancel.hide() }
+        if !s.running && s.output.is_some() { open.show() } else { open.hide() }
+    }
 }
 
 #[cfg(test)]
@@ -309,5 +364,13 @@ mod tests {
         assert_eq!(classify(&report([601, 200, 200], [1001, 0, 0])).0, "filme telecinado (3:2)");
         assert_eq!(classify(&report([1990, 5, 5], [1900, 0, 100])).0, "entrelaçado");
         assert_eq!(classify("").0, "entrelaçado");
+    }
+
+    #[test]
+    fn drop_paths() {
+        assert_eq!(dropped_path("file:///home/a/Meu%20DVD.iso\r\nfile:///x"), Some("/home/a/Meu DVD.iso".into()));
+        assert_eq!(dropped_path("file:///v/S%C3%A3o%2"), Some("/v/São%2".into()));
+        assert_eq!(dropped_path("C:\\DVD\\filme.iso"), Some("C:\\DVD\\filme.iso".into()));
+        assert_eq!(dropped_path(""), None);
     }
 }

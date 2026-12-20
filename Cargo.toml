@@ -4,8 +4,10 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-eframe = "0.38"
-rfd = "0.15"
+fltk = "1.5"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+fltk = { version = "1.5", features = ["use-wayland"] }
 
 [profile.release]
 strip = true
