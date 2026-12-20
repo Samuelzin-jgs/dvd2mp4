@@ -20,7 +20,12 @@ git clone -q --depth 1 -b stable https://code.videolan.org/videolan/x264.git
 get https://bitbucket.org/multicoreware/x265_git/downloads/x265_4.1.tar.gz z
 # x265 4.1 ainda pede comportamento OLD de políticas que o CMake 4 removeu
 perl -i -pe 's/^\s*cmake_policy\(SET CMP00(25|54) OLD\)//' x265_4.1/source/CMakeLists.txt
-(cd x265_4.1/build && cmake ../source -DCMAKE_INSTALL_PREFIX="$P" -DENABLE_SHARED=OFF -DENABLE_CLI=OFF -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 && make -j"$J" install)
+# no Mac ARM o CMake diz "arm64" e o x265 só liga o NEON com "aarch64"; sem isso o código ARM não compila
+X265=(-DCMAKE_INSTALL_PREFIX="$P" -DENABLE_SHARED=OFF -DENABLE_CLI=OFF -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5)
+[ "$(uname -m)" = arm64 ] && X265+=(-DCMAKE_SYSTEM_PROCESSOR=aarch64)
+(cd x265_4.1/build && cmake ../source "${X265[@]}" && make -j"$J" install) ||
+  # plano B: sem assembly (mais lento, mas o x265 é só o plano B do H.265 no Mac; o VideoToolbox vem antes)
+  (rm -rf x265_4.1/build/* && cd x265_4.1/build && cmake ../source "${X265[@]}" -DENABLE_ASSEMBLY=OFF && make -j"$J" install)
 
 git clone -q --depth 1 -b v3.0.2 https://gitlab.com/AOMediaCodec/SVT-AV1.git
 (cd SVT-AV1/Build && cmake .. -DCMAKE_INSTALL_PREFIX="$P" -DBUILD_SHARED_LIBS=OFF -DBUILD_APPS=OFF -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 && make -j"$J" install)
