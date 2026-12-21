@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::{cell::RefCell, rc::Rc};
 
 const DRIVE: &str = "/dev/sr0";
 const FORMATS: [&str; 3] = ["MP4", "MKV", "MOV"];
@@ -114,6 +115,8 @@ fn encoder_names() -> Vec<&'static str> {
 }
 /// Encoder escolhido na janela.
 static ENC_CHOICE: Mutex<&str> = Mutex::new("Automático");
+/// Pasta escolhida em "Salvar em"; None = ao lado do original.
+static OUT_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 /// Teste de 0,2 s: o encoder consegue gerar 1440p60 nesta máquina?
 fn works((_, _, pre, tail, args): &Enc) -> bool {
@@ -240,8 +243,11 @@ fn dropped_path(text: &str) -> Option<PathBuf> {
     (!out.is_empty()).then(|| PathBuf::from(String::from_utf8_lossy(&out).into_owned()))
 }
 
-/// ffmpeg/ffprobe que vêm junto no zip da release; senão o do PATH.
+/// ffmpeg que vem junto (embutido no exe do Windows, ao lado do app nos outros); senão o do PATH.
 fn tool(name: &str) -> Command {
+    #[cfg(feature = "embed-ffmpeg")]
+    let bundled = embedded_ffmpeg();
+    #[cfg(not(feature = "embed-ffmpeg"))]
     let bundled = std::env::current_exe()
         .ok()
         .and_then(|e| Some(e.parent()?.join(name).with_extension(std::env::consts::EXE_EXTENSION)))
@@ -253,20 +259,42 @@ fn tool(name: &str) -> Command {
     cmd
 }
 
+/// exe portátil do Windows: o ffmpeg vai dentro e é extraído uma vez pra %LOCALAPPDATA%\dvd2mp4.
+#[cfg(feature = "embed-ffmpeg")]
+fn embedded_ffmpeg() -> Option<PathBuf> {
+    const FFMPEG: &[u8] = include_bytes!(env!("DVD2MP4_FFMPEG"));
+    let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("dvd2mp4");
+    // nome com versão+tamanho: release nova extrai o ffmpeg novo
+    let exe = dir.join(format!("ffmpeg-{}-{}.exe", env!("CARGO_PKG_VERSION"), FFMPEG.len()));
+    if std::fs::metadata(&exe).map(|m| m.len()).ok() != Some(FFMPEG.len() as u64) {
+        std::fs::create_dir_all(&dir).ok()?;
+        let tmp = exe.with_extension("tmp"); // rename atômico: nunca fica um exe pela metade
+        std::fs::write(&tmp, FFMPEG).ok()?;
+        std::fs::rename(&tmp, &exe).ok()?;
+    }
+    Some(exe)
+}
+
 /// Duração (s) de um título, ou None se o título não existe.
 /// `preindex` lê o título inteiro: duração exata mesmo quando o IFO do DVD mente (ex.: 631 s num título de 762 s).
 fn title_duration(input: &Path, title: u32, preindex: bool) -> Option<f64> {
-    let out = tool("ffprobe")
-        .args(["-v", "error", "-f", "dvdvideo", "-preindex", if preindex { "1" } else { "0" }])
+    // ffmpeg sem saída sempre "falha"; o que importa é a linha Duration (ausente se o título não existe).
+    // Sem ffprobe: o exe do Windows embute um binário só.
+    let out = tool("ffmpeg")
+        .args(["-hide_banner", "-nostdin", "-f", "dvdvideo", "-preindex", if preindex { "1" } else { "0" }])
         .args(["-title", &title.to_string(), "-i"])
         .arg(input)
-        .args(["-show_entries", "format=duration", "-of", "csv=p=0"])
         .output()
         .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+    parse_duration(&String::from_utf8_lossy(&out.stderr))
+}
+
+/// "  Duration: 00:12:41.76, start: ..." → 761.76
+fn parse_duration(log: &str) -> Option<f64> {
+    let t = log.split("Duration: ").nth(1)?.split(',').next()?;
+    let mut p = t.split(':').map(|x| x.parse::<f64>().ok());
+    let (h, m, s) = (p.next()??, p.next()??, p.next()??);
+    Some(h * 3600.0 + m * 60.0 + s)
 }
 
 /// Primeiro número depois de `key` em `text`.
@@ -313,7 +341,7 @@ fn longest_title(input: &Path) -> Option<(u32, f64)> {
         .max_by(|a, b| a.1.total_cmp(&b.1))
 }
 
-fn output_path(input: &Path, ext: &str) -> PathBuf {
+fn output_path(input: &Path, ext: &str, dest: Option<&Path>) -> PathBuf {
     let (dir, name) = if input.starts_with("/dev") {
         let videos = dirs_videos();
         (videos, "DVD".to_string())
@@ -327,6 +355,7 @@ fn output_path(input: &Path, ext: &str) -> PathBuf {
         let name = base.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or("DVD".into());
         (base.parent().map(Path::to_path_buf).unwrap_or_default(), name)
     };
+    let dir = dest.map(Path::to_path_buf).unwrap_or(dir);
     let mut out = dir.join(format!("{name}.{ext}"));
     let mut n = 1;
     while out.exists() {
@@ -358,7 +387,8 @@ fn convert(input: &Path, state: &Mutex<State>, cancel: &AtomicBool) -> Result<Pa
         .ok_or("Não consegui ler isso como DVD.\nUse uma ISO de DVD, uma pasta VIDEO_TS ou um disco no leitor.")?;
     // no leitor físico o preindex leria o disco inteiro (minutos); em ISO/pasta custa menos de 1 s
     let duration = if input.starts_with("/dev") { duration } else { title_duration(input, title, true).unwrap_or(duration) };
-    let out = output_path(input, &FORMATS[fmt].to_lowercase());
+    let dest = OUT_DIR.lock().unwrap().clone();
+    let out = output_path(input, &FORMATS[fmt].to_lowercase(), dest.as_deref());
     log(state, &format!("Título mais longo: {title} ({:.0} min)", duration / 60.0));
     set(state, format!("Analisando o tipo de gravação (título {title})…"), 0.0);
     let (kind, deint) = detect(input, title, duration);
@@ -469,7 +499,8 @@ fn config_path() -> Option<PathBuf> {
 /// Uma linha por escolha: codec, resolução, formato (índices) e nome do encoder.
 fn settings_text() -> String {
     let i = |a: &AtomicUsize| a.load(Ordering::SeqCst);
-    format!("{}\n{}\n{}\n{}\n", i(&CODEC), i(&RES), i(&FMT), ENC_CHOICE.lock().unwrap())
+    let dest = OUT_DIR.lock().unwrap().as_ref().map(|d| d.display().to_string()).unwrap_or_default();
+    format!("{}\n{}\n{}\n{}\n{dest}\n", i(&CODEC), i(&RES), i(&FMT), ENC_CHOICE.lock().unwrap())
 }
 
 /// Aplica um arquivo de configuração; linha inválida (arquivo antigo/editado) mantém o padrão.
@@ -483,6 +514,8 @@ fn apply_settings(text: &str) {
     if let Some(e) = l.next().and_then(|e| encoder_names().into_iter().find(|n| *n == e)) {
         *ENC_CHOICE.lock().unwrap() = e;
     }
+    // pasta apagada/pendrive fora → volta pra ao lado do original
+    *OUT_DIR.lock().unwrap() = l.next().map(PathBuf::from).filter(|d| d.is_dir());
 }
 
 fn save_settings() {
@@ -512,6 +545,7 @@ fn main() {
         b.set_label_size(15);
     };
     let shared: Shared = Default::default();
+    let selected: Rc<RefCell<Option<PathBuf>>> = Default::default();
 
     let mut win = Window::default().with_size(520, 420).with_label("DVD para MP4");
     let mut title = Frame::new(0, 12, 520, 34, "DVD → MP4 (59,94 fps)");
@@ -521,6 +555,7 @@ fn main() {
     drop.set_frame(FrameType::RFlatBox);
     drop.set_color(fill);
     drop.set_label_size(17);
+    drop.set_align(Align::Inside | Align::Wrap | Align::Center);
     let mut iso = Button::new(20, 160, 150, 36, "📀 Abrir ISO…");
     let mut dir = Button::new(180, 160, 150, 36, "📁 Abrir pasta…");
     let mut drive = Button::new(340, 160, 160, 36, "💿 Ler do DVD");
@@ -549,6 +584,21 @@ fn main() {
         *ENC_CHOICE.lock().unwrap() = encoder_names()[c.value().max(0) as usize];
         save_settings();
     });
+    let mut savebtn = Button::new(240, 246, 260, 30, "");
+    let save_label = |b: &mut Button| match OUT_DIR.lock().unwrap().as_deref() {
+        Some(d) => b.set_label(&format!("💾 Salvar em: {}", d.file_name().map_or(d.display().to_string(), |n| n.to_string_lossy().into()))),
+        None => b.set_label("💾 Salvar em: junto do DVD"),
+    };
+    save_label(&mut savebtn);
+    savebtn.set_callback(move |b| {
+        let mut c = dialog::NativeFileChooser::new(dialog::NativeFileChooserType::BrowseDir);
+        c.show();
+        if !c.filename().as_os_str().is_empty() {
+            *OUT_DIR.lock().unwrap() = Some(c.filename());
+            save_label(b);
+            save_settings();
+        }
+    });
     for c in [&mut codec, &mut res, &mut fmt, &mut encsel] {
         c.set_frame(FrameType::RFlatBox);
         c.set_down_frame(FrameType::RFlatBox);
@@ -568,12 +618,20 @@ fn main() {
     bar.set_label_color(Color::White);
     let mut status = Frame::new(20, 316, 480, 54, "");
     status.set_align(Align::Inside | Align::Wrap | Align::Center);
+    let mut go = Button::new(20, 376, 120, 30, "▶ Iniciar");
+    go.set_color(hover);
+    go.set_selection_color(Color::from_rgb(0, 120, 165));
+    go.set_label_color(Color::White);
+    go.deactivate();
     let mut cancel = Button::new(20, 376, 120, 30, "Cancelar");
     let mut open = Button::new(150, 376, 200, 30, "Abrir pasta do vídeo");
     let mut logbtn = Button::new(380, 376, 120, 30, "Ver log ▾");
-    for b in [&mut iso, &mut dir, &mut drive, &mut cancel, &mut open, &mut logbtn] {
+    for b in [&mut iso, &mut dir, &mut drive, &mut savebtn, &mut cancel, &mut open, &mut logbtn] {
         style(b);
     }
+    go.set_frame(FrameType::RFlatBox);
+    go.set_down_frame(FrameType::RFlatBox);
+    go.set_label_size(15);
     let mut logbuf = TextBuffer::default();
     let mut logview = TextDisplay::new(20, 420, 480, 250, "");
     logview.set_buffer(logbuf.clone());
@@ -590,25 +648,39 @@ fn main() {
     if !Path::new(DRIVE).exists() {
         drive.hide();
     }
-    let sh = shared.clone();
+    let pick = {
+        let (sel, mut d, mut g) = (selected.clone(), drop.clone(), go.clone());
+        move |p: PathBuf| {
+            d.set_label(&format!("✔ {}\n\nescolha as opções e clique em Iniciar", p.display()));
+            g.activate();
+            *sel.borrow_mut() = Some(p);
+        }
+    };
+    let mut pk = pick.clone();
     iso.set_callback(move |_| {
         let mut c = dialog::NativeFileChooser::new(dialog::NativeFileChooserType::BrowseFile);
         c.set_filter("ISO de DVD\t*.{iso,ISO}");
         c.show();
         if !c.filename().as_os_str().is_empty() {
-            start(c.filename(), &sh);
+            pk(c.filename());
         }
     });
-    let sh = shared.clone();
+    let mut pk = pick.clone();
     dir.set_callback(move |_| {
         let mut c = dialog::NativeFileChooser::new(dialog::NativeFileChooserType::BrowseDir);
         c.show();
         if !c.filename().as_os_str().is_empty() {
-            start(c.filename(), &sh);
+            pk(c.filename());
         }
     });
-    let sh = shared.clone();
-    drive.set_callback(move |_| start(DRIVE.into(), &sh));
+    let mut pk = pick.clone();
+    drive.set_callback(move |_| pk(DRIVE.into()));
+    let (sh, sel) = (shared.clone(), selected.clone());
+    go.set_callback(move |_| {
+        if let Some(p) = sel.borrow().clone() {
+            start(p, &sh);
+        }
+    });
     let flag = shared.1.clone();
     cancel.set_callback(move |_| flag.store(true, Ordering::SeqCst));
     let st = shared.0.clone();
@@ -632,7 +704,7 @@ fn main() {
         }
     });
 
-    let sh = shared.clone();
+    let mut pk = pick.clone();
     let mut d = drop.clone();
     win.handle(move |_, ev| match ev {
         Event::DndEnter | Event::DndDrag | Event::DndRelease => {
@@ -649,7 +721,7 @@ fn main() {
             d.set_color(fill);
             d.redraw();
             if let Some(p) = dropped_path(&app::event_text()) {
-                start(p, &sh);
+                pk(p);
             }
             true
         }
@@ -672,14 +744,14 @@ fn main() {
         bar.set_value(s.progress);
         bar.set_label(&format!("{:.0}%", s.progress * 100.0));
         status.set_label(&s.msg);
-        for b in [&mut iso, &mut dir, &mut drive] {
+        for b in [&mut iso, &mut dir, &mut drive, &mut savebtn] {
             if s.running { b.deactivate() } else { b.activate() }
         }
         for c in [&mut codec, &mut res, &mut fmt, &mut encsel] {
             if s.running { c.deactivate() } else { c.activate() }
         }
         if s.running || s.progress > 0.0 { bar.show() } else { bar.hide() }
-        if s.running { cancel.show() } else { cancel.hide() }
+        if s.running { cancel.show(); go.hide() } else { cancel.hide(); go.show() }
         if !s.running && s.output.is_some() { open.show() } else { open.hide() }
     }
 }
@@ -689,9 +761,10 @@ mod tests {
     use super::*;
     #[test]
     fn output_names() {
-        assert_eq!(output_path(Path::new("/x/Filme.iso"), "mp4"), PathBuf::from("/x/Filme.mp4"));
-        assert_eq!(output_path(Path::new("/x/Filme/VIDEO_TS"), "mkv"), PathBuf::from("/x/Filme.mkv"));
-        assert_eq!(output_path(Path::new("/x/Filme"), "mov"), PathBuf::from("/x/Filme.mov"));
+        assert_eq!(output_path(Path::new("/x/Filme.iso"), "mp4", None), PathBuf::from("/x/Filme.mp4"));
+        assert_eq!(output_path(Path::new("/x/Filme/VIDEO_TS"), "mkv", None), PathBuf::from("/x/Filme.mkv"));
+        assert_eq!(output_path(Path::new("/x/Filme"), "mov", None), PathBuf::from("/x/Filme.mov"));
+        assert_eq!(output_path(Path::new("/x/Filme/VIDEO_TS"), "mp4", Some(Path::new("/y"))), PathBuf::from("/y/Filme.mp4"));
     }
 
     fn report(rep: [u32; 3], multi: [u32; 3]) -> String {
@@ -739,10 +812,11 @@ mod tests {
 
     #[test]
     fn settings_roundtrip() {
-        apply_settings("1\n0\n2\nCPU\n");
-        assert_eq!(settings_text(), "1\n0\n2\nCPU\n");
-        apply_settings("9\nlixo\n1\nPlacaInexistente\n"); // inválidos mantêm o que estava
-        assert_eq!(settings_text(), "1\n0\n1\nCPU\n");
+        let tmp = std::env::temp_dir().display().to_string();
+        apply_settings(&format!("1\n0\n2\nCPU\n{tmp}\n"));
+        assert_eq!(settings_text(), format!("1\n0\n2\nCPU\n{tmp}\n"));
+        apply_settings("9\nlixo\n1\nPlacaInexistente\n/pasta/que/nao/existe\n"); // inválidos mantêm o padrão
+        assert_eq!(settings_text(), "1\n0\n1\nCPU\n\n");
         apply_settings("0\n2\n0\nAutomático\n");
     }
 
@@ -752,6 +826,23 @@ mod tests {
         assert_eq!(without_pix_fmt(a), ["-c:v", "h264_nvenc", "-cq", "19"]);
         assert!(gpu_deint("VAAPI", 1440, "").is_empty());
         assert_eq!(gpu_deint("NVIDIA", 1440, "")[0].0, "CUDA");
+    }
+
+    #[cfg(feature = "embed-ffmpeg")]
+    #[test]
+    fn embedded_runs() {
+        let exe = embedded_ffmpeg().unwrap();
+        #[cfg(unix)] // o recurso é só pro Windows; aqui o teste roda no Linux
+        std::fs::set_permissions(&exe, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        assert!(Command::new(&exe).arg("-version").output().unwrap().status.success());
+        assert_eq!(embedded_ffmpeg(), Some(exe)); // segunda vez reaproveita
+    }
+
+    #[test]
+    fn durations() {
+        assert_eq!(parse_duration("Input #0, dvdvideo\n  Duration: 00:12:41.76, start: 0.0"), Some(761.76));
+        assert_eq!(parse_duration("Duration: N/A, start"), None);
+        assert_eq!(parse_duration("Error opening input files: Stream not found"), None);
     }
 
     #[test]

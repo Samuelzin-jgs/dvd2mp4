@@ -29,15 +29,13 @@ jobs:
           targets: ${{ matrix.target }}
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libx11-dev libxext-dev libxft-dev libxinerama-dev libxcursor-dev libxrender-dev libxfixes-dev libpango1.0-dev libgl1-mesa-dev libglu1-mesa-dev libwayland-dev wayland-protocols libxkbcommon-dev libdbus-1-dev
-      - run: cargo build --release --target ${{ matrix.target }}
-
       - name: ffmpeg estático
         run: |
           mkdir -p pkg ff && cd ff
           if [ "${{ matrix.ff }}" = btbn ]; then
             base=https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-${{ matrix.ffname }}-gpl
             if [ "$RUNNER_OS" = Windows ]; then curl -fsSL -o f.zip $base.zip && 7z x -y f.zip >/dev/null; else curl -fsSL $base.tar.xz | tar xJ; fi
-            find . -path '*/bin/ff*' \( -name ffmpeg -o -name ffprobe -o -name ffmpeg.exe -o -name ffprobe.exe \) -exec cp {} ../pkg/ \;
+            find . -path '*/bin/ff*' \( -name ffmpeg -o -name ffmpeg.exe \) -exec cp {} ../pkg/ \;
           else
             # nenhum ffmpeg pronto pra Mac lê DVD: compila um estático (~20 min)
             brew install nasm pkg-config
@@ -55,17 +53,24 @@ jobs:
           [ "$RUNNER_OS" = macOS ] && need="$need h264_videotoolbox hevc_videotoolbox"
           for e in $need; do grep -q " $e " ../enc.txt || { echo "ffmpeg sem $e"; exit 1; }; done
 
+      - name: compilar
+        run: |
+          # Windows: exe portátil único, com o ffmpeg dentro
+          if [ "$RUNNER_OS" = Windows ]; then export DVD2MP4_FFMPEG="$PWD/pkg/ffmpeg.exe" F="--features embed-ffmpeg"; fi
+          cargo build --release --target ${{ matrix.target }} $F
+
       - name: empacotar
         run: |
           cp target/${{ matrix.target }}/release/dvd2mp4* pkg/ && rm -f pkg/*.d pkg/*.pdb
           cp LEIA-ME.txt pkg/
           out=dvd2mp4-${{ matrix.name }}.zip
           if [ "$RUNNER_OS" = Windows ]; then
-            7z a $out ./pkg/*
+            out=dvd2mp4-${{ matrix.name }}.exe
+            cp pkg/dvd2mp4.exe $out
           elif [ "$RUNNER_OS" = Linux ]; then
             # AppImage: um arquivo só, com ícone e atalho; o ffmpeg vai junto em usr/bin, ao lado do app
             out=dvd2mp4-${{ matrix.name }}.AppImage
-            mkdir -p AppDir/usr/bin && cp pkg/dvd2mp4 pkg/ffmpeg pkg/ffprobe AppDir/usr/bin/
+            mkdir -p AppDir/usr/bin && cp pkg/dvd2mp4 pkg/ffmpeg AppDir/usr/bin/
             cp ci/dvd2mp4.desktop ci/dvd2mp4.svg AppDir/
             printf '#!/bin/sh\nexec "$(dirname "$(readlink -f "$0")")/usr/bin/dvd2mp4" "$@"\n' > AppDir/AppRun && chmod +x AppDir/AppRun
             curl -fsSL -o appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-$(uname -m).AppImage

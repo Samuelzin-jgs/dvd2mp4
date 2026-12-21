@@ -1,15 +1,17 @@
 DVD para MP4 — converte DVD (ISO, pasta VIDEO_TS ou disco) em vídeo 59,94 fps
 
-1. Extraia o zip numa pasta (deixe o ffmpeg e o ffprobe junto do programa).
+1. Windows: é só abrir o .exe (o ffmpeg vai dentro dele). Mac: extraia o zip numa pasta e deixe o ffmpeg junto do programa.
 2. Abra o dvd2mp4.
 3. Arraste uma ISO ou a pasta do DVD para a janela (ou clique em Abrir ISO / Abrir pasta).
    Para um disco no leitor: Abrir pasta e escolha o drive do DVD.
-4. O vídeo é salvo ao lado da ISO/pasta.
+4. Escolha as opções e clique em Iniciar.
+5. O vídeo é salvo ao lado da ISO/pasta, ou na pasta escolhida em "Salvar em".
 
 Opções (ficam salvas para a próxima vez):
   Codec      H.264 (padrão, toca em tudo), H.265 ou AV1 (arquivos menores)
   Resolução  720p, 1080p ou 1440p (padrão; no YouTube 1440p ganha mais bitrate)
   Formato    MP4 (padrão), MKV ou MOV (AV1 não funciona em MOV)
+  Salvar em  pasta onde o vídeo é gravado
   Encoder    Automático usa a placa de vídeo (NVIDIA, Intel, AMD ou Apple) e,
              se não houver, a CPU. Dá para forçar um específico.
 O tipo de gravação (entrelaçada, telecinada ou progressiva) é detectado sozinho.

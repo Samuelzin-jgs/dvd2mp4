@@ -1,6 +1,6 @@
 [package]
 name = "dvd2mp4"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 
 [dependencies]
@@ -8,6 +8,10 @@ fltk = "1.5"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 fltk = { version = "1.5", features = ["use-wayland"] }
+
+[features]
+# exe único no Windows: DVD2MP4_FFMPEG=caminho\ffmpeg.exe cargo build --features embed-ffmpeg
+embed-ffmpeg = []
 
 [profile.release]
 strip = true

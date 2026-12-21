@@ -46,10 +46,10 @@ cd ffmpeg-8.0
   --disable-lzma --disable-sdl2 --disable-xlib --disable-libxcb --disable-iconv \
   || { tail -40 ffbuild/config.log; exit 1; }
 make -j"$J"
-cp ffmpeg ffprobe "$OUT/"
+cp ffmpeg "$OUT/"
 
 # só bibliotecas do sistema podem aparecer; qualquer /opt/homebrew ou /usr/local quebraria no Mac do usuário
-for b in "$OUT/ffmpeg" "$OUT/ffprobe"; do
+for b in "$OUT/ffmpeg"; do
   otool -L "$b"
   ! otool -L "$b" | tail -n +2 | grep -vE '^\s+(/usr/lib/|/System/)'
 done
