@@ -1,6 +1,6 @@
 // DVD → MP4 1440p 59,94fps. Toda a conversão é feita pelo ffmpeg (demuxer dvdvideo).
 #![windows_subsystem = "windows"]
-use fltk::{app, button::Button, menu::Choice, dialog, enums::{Align, Color, Event, Font, FrameType}, frame::Frame, misc::Progress, prelude::*, text::{TextBuffer, TextDisplay}, window::Window};
+use fltk::{app, button::Button, menu::Choice, dialog, enums::{Align, CallbackTrigger, Color, Event, Font, FrameType}, frame::Frame, image::{PngImage, SharedImage}, misc::Progress, prelude::*, text::{TextBuffer, TextDisplay}, valuator::HorNiceSlider, window::Window};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -118,6 +118,26 @@ static ENC_CHOICE: Mutex<&str> = Mutex::new("Automático");
 /// Pasta escolhida em "Salvar em"; None = ao lado do original.
 static OUT_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 
+/// Logo por cima do vídeo. Tamanho = altura do logo / altura do vídeo; x, y = posição de 0 (esquerda/topo) a 1.
+#[derive(Clone, Debug, PartialEq)]
+struct Watermark {
+    path: Option<PathBuf>,
+    size: f64,
+    opacity: f64,
+    x: f64,
+    y: f64,
+}
+static WM: Mutex<Watermark> = Mutex::new(Watermark { path: None, size: 0.12, opacity: 0.8, x: 0.97, y: 0.04 });
+
+/// filter_complex com o logo: entrada 0 = DVD (passa por `main`), entrada 1 = imagem. `tail` é o fim exigido pelo encoder.
+fn wm_graph(main: &str, tail: &str, h: u32, wm: &Watermark) -> String {
+    let lh = ((h as f64 * wm.size) as u32).max(2);
+    format!(
+        "[0:v:0]{main}[v0];[1:v]format=rgba,scale=-1:{lh},colorchannelmixer=aa={:.2}[wm];[v0][wm]overlay=x=(main_w-overlay_w)*{:.4}:y=(main_h-overlay_h)*{:.4}{tail}[vout]",
+        wm.opacity, wm.x, wm.y
+    )
+}
+
 /// Teste de 0,2 s: o encoder consegue gerar 1440p60 nesta máquina?
 fn works((_, _, pre, tail, args): &Enc) -> bool {
     tool("ffmpeg")
@@ -176,7 +196,7 @@ struct State {
 
 type Shared = (Arc<Mutex<State>>, Arc<AtomicBool>);
 
-fn start(input: PathBuf, title: u32, (state, cancel): &Shared) {
+fn start(input: PathBuf, pick: Pick, (state, cancel): &Shared) {
     let mut s = state.lock().unwrap();
     if s.running {
         return;
@@ -186,7 +206,7 @@ fn start(input: PathBuf, title: u32, (state, cancel): &Shared) {
     drop(s);
     let (state, cancel) = (state.clone(), cancel.clone());
     std::thread::spawn(move || {
-        let result = convert(&input, title, &state, &cancel);
+        let result = run(&input, pick, &state, &cancel);
         let mut s = state.lock().unwrap();
         s.running = false;
         match result {
@@ -431,6 +451,17 @@ fn list_titles(input: &Path) -> Vec<(u32, f64)> {
     (1..=99).map_while(|t| title_duration(input, t, false).map(|d| (t, d))).collect()
 }
 
+/// Item da caixa "Título" → o que converter (depois dos títulos vêm "todos juntos" e "todos separados").
+fn pick_from(titles: &[(u32, f64)], idx: i32) -> Option<Pick> {
+    let i = usize::try_from(idx).ok()?;
+    match i.checked_sub(titles.len()) {
+        None => Some(Pick::One(titles[i].0)),
+        Some(0) => Some(Pick::Joined(real_titles(titles))),
+        Some(1) => Some(Pick::Each(real_titles(titles))),
+        _ => None,
+    }
+}
+
 /// Índice do título mais longo (o filme/programa principal, escolhido por padrão).
 fn longest(titles: &[(u32, f64)]) -> usize {
     (0..titles.len()).max_by(|&a, &b| titles[a].1.total_cmp(&titles[b].1)).unwrap_or(0)
@@ -442,7 +473,7 @@ fn clock(secs: f64) -> String {
     if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
 }
 
-fn output_path(input: &Path, ext: &str, dest: Option<&Path>) -> PathBuf {
+fn output_path(input: &Path, suffix: &str, ext: &str, dest: Option<&Path>) -> PathBuf {
     let (dir, name) = if input.starts_with("/dev") {
         let videos = dirs_videos();
         (videos, "DVD".to_string())
@@ -457,11 +488,11 @@ fn output_path(input: &Path, ext: &str, dest: Option<&Path>) -> PathBuf {
         (base.parent().map(Path::to_path_buf).unwrap_or_default(), name)
     };
     let dir = dest.map(Path::to_path_buf).unwrap_or(dir);
-    let mut out = dir.join(format!("{name}.{ext}"));
+    let mut out = dir.join(format!("{name}{suffix}.{ext}"));
     let mut n = 1;
     while out.exists() {
         n += 1;
-        out = dir.join(format!("{name} ({n}).{ext}"));
+        out = dir.join(format!("{name}{suffix} ({n}).{ext}"));
     }
     out
 }
@@ -478,20 +509,113 @@ fn dirs_videos() -> PathBuf {
         .unwrap_or(home)
 }
 
-fn convert(input: &Path, title: u32, state: &Mutex<State>, cancel: &AtomicBool) -> Result<PathBuf, String> {
-    let (codec, fmt) = (CODEC.load(Ordering::SeqCst), FMT.load(Ordering::SeqCst));
-    if CODECS[codec] == "AV1" && FORMATS[fmt] == "MOV" {
+/// O que converter: um título, todos juntos num vídeo, ou todos em vídeos separados.
+#[derive(Clone, Debug, PartialEq)]
+enum Pick {
+    One(u32),
+    Joined(Vec<u32>),
+    Each(Vec<u32>),
+}
+
+/// Títulos que entram no "Todos": sem os de menos de 5 s (menu/tela preta de gravador).
+fn real_titles(titles: &[(u32, f64)]) -> Vec<u32> {
+    let v: Vec<u32> = titles.iter().filter(|t| t.1 >= 5.0).map(|t| t.0).collect();
+    if v.is_empty() { titles.iter().map(|t| t.0).collect() } else { v }
+}
+
+/// Progresso somado de todas as partes de uma conversão.
+struct Job {
+    started: std::time::Instant,
+    done: f64,  // segundos de vídeo das partes já prontas
+    total: f64, // segundos de vídeo de tudo
+    bytes: f64, // tamanho das partes já prontas
+}
+
+fn run(input: &Path, pick: Pick, state: &Mutex<State>, cancel: &AtomicBool) -> Result<PathBuf, String> {
+    let fmt = FMT.load(Ordering::SeqCst);
+    if CODECS[CODEC.load(Ordering::SeqCst)] == "AV1" && FORMATS[fmt] == "MOV" {
         return Err("AV1 não funciona em MOV.\nEscolha MP4 ou MKV, ou outro codec.".into());
     }
     log(state, &format!("Entrada: {}", input.display()));
-    let duration = title_duration(input, title, false)
-        .ok_or("Não consegui ler isso como DVD.\nUse uma ISO de DVD, uma pasta VIDEO_TS ou um disco no leitor.")?;
-    // no leitor físico o preindex leria o disco inteiro (minutos); em ISO/pasta custa menos de 1 s
-    let duration = if input.starts_with("/dev") { duration } else { title_duration(input, title, true).unwrap_or(duration) };
+    let (titles, joined, each) = match pick {
+        Pick::One(t) => (vec![t], false, false),
+        Pick::Joined(v) => (v, true, false),
+        Pick::Each(v) => (v, false, true),
+    };
+    let unreadable = "Não consegui ler isso como DVD.\nUse uma ISO de DVD, uma pasta VIDEO_TS ou um disco no leitor.";
+    let mut durs = Vec::new();
+    for &t in &titles {
+        let d = title_duration(input, t, false).ok_or(unreadable)?;
+        // no leitor físico o preindex leria o disco inteiro (minutos); em ISO/pasta custa menos de 1 s
+        durs.push(if input.starts_with("/dev") { d } else { title_duration(input, t, true).unwrap_or(d) });
+    }
+    let ext = FORMATS[fmt].to_lowercase();
     let dest = OUT_DIR.lock().unwrap().clone();
-    let out = output_path(input, &FORMATS[fmt].to_lowercase(), dest.as_deref());
+    let final_out = output_path(input, "", &ext, dest.as_deref());
+    let mut job = Job { started: std::time::Instant::now(), done: 0.0, total: durs.iter().sum(), bytes: 0.0 };
+    let n = titles.len();
+    let mut outs: Vec<PathBuf> = Vec::new();
+    for (i, (&t, &d)) in titles.iter().zip(&durs).enumerate() {
+        let out = if each {
+            output_path(input, &format!(" - título {t}"), &ext, dest.as_deref())
+        } else if joined && n > 1 {
+            final_out.with_file_name(format!(".dvd2mp4 parte {} - {}", i + 1, final_out.file_name().unwrap().to_string_lossy()))
+        } else {
+            final_out.clone()
+        };
+        let label = if n > 1 { format!("título {t}, {} de {n}", i + 1) } else { format!("título {t}") };
+        if let Err(e) = convert(input, t, d, &out, &label, &job, state, cancel) {
+            if joined {
+                outs.iter().for_each(|o| { std::fs::remove_file(o).ok(); });
+            } else if !outs.is_empty() {
+                return Err(format!("{e}\n({} vídeo(s) já prontos ficaram salvos)", outs.len()));
+            }
+            return Err(e);
+        }
+        job.done += d;
+        job.bytes += std::fs::metadata(&out).map_or(0.0, |m| m.len() as f64);
+        outs.push(out);
+    }
+    if joined && n > 1 {
+        set(state, "Juntando os títulos num vídeo só…".into(), 1.0);
+        let r = concat(&outs, &final_out, state);
+        outs.iter().for_each(|o| { std::fs::remove_file(o).ok(); });
+        r?;
+        return Ok(final_out);
+    }
+    Ok(outs.pop().unwrap())
+}
+
+/// Junta partes com os mesmos parâmetros de codificação sem reconverter (concat demuxer, -c copy).
+fn concat(parts: &[PathBuf], out: &Path, state: &Mutex<State>) -> Result<(), String> {
+    let list = out.with_file_name(".dvd2mp4-lista.txt");
+    // nomes relativos à pasta da lista; aspas simples escapadas do jeito do ffmpeg
+    let text: String = parts.iter().map(|p| format!("file '{}'\n", p.file_name().unwrap().to_string_lossy().replace('\'', "'\\''"))).collect();
+    std::fs::write(&list, text).map_err(|e| e.to_string())?;
+    let mp4 = !out.extension().is_some_and(|e| e == "mkv");
+    let res = tool("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-f", "concat", "-safe", "0", "-i"])
+        .arg(&list)
+        .args(["-map", "0", "-c", "copy"])
+        .args(if mp4 { &["-movflags", "+faststart"][..] } else { &[][..] })
+        .arg(out)
+        .output();
+    std::fs::remove_file(&list).ok();
+    let res = res.map_err(|e| e.to_string())?;
+    let err = String::from_utf8_lossy(&res.stderr);
+    err.lines().for_each(|l| log(state, l));
+    if !res.status.success() {
+        std::fs::remove_file(out).ok();
+        return Err(format!("Não consegui juntar os títulos:\n{}", err.lines().last().unwrap_or("")));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn convert(input: &Path, title: u32, duration: f64, out: &Path, label: &str, job: &Job, state: &Mutex<State>, cancel: &AtomicBool) -> Result<(), String> {
+    let (codec, fmt) = (CODEC.load(Ordering::SeqCst), FMT.load(Ordering::SeqCst));
     log(state, &format!("Título {title} ({})", clock(duration)));
-    set(state, format!("Analisando o tipo de gravação (título {title})…"), 0.0);
+    set(state, format!("Analisando o tipo de gravação ({label})…"), job.done / job.total);
     let (kind, deint) = detect(input, title, duration);
     log(state, &format!("Tipo de gravação: {kind}"));
     let choice = *ENC_CHOICE.lock().unwrap();
@@ -501,8 +625,14 @@ fn convert(input: &Path, title: u32, state: &Mutex<State>, cancel: &AtomicBool) 
     let mut enc_args = scale_rates(enc_args, yt_mbps);
     log(state, &format!("Resolução: {height}p"));
     // entrelaçado: tenta desentrelaçar na placa de vídeo; filme/progressivo e plano B ficam na CPU
+    let wm = WM.lock().unwrap().clone();
+    let logo = wm.path.clone().filter(|p| p.is_file());
     let gpu = if deint == BWDIF {
-        gpu_deint(enc, height, tail).into_iter().find(|(_, dpre, f, cuda)| works_with(dpre, pre, f, &enc_args, *cuda))
+        gpu_deint(enc, height, tail)
+            .into_iter()
+            // com logo, CUDA não: baixar os quadros pro overlay faz o NVENC recusar, e o overlay_cuda sai com 736 linhas e faixa verde
+            .filter(|(_, _, _, cuda)| !(*cuda && logo.is_some()))
+            .find(|(_, dpre, f, cuda)| works_with(dpre, pre, f, &enc_args, *cuda))
     } else {
         None
     };
@@ -515,9 +645,18 @@ fn convert(input: &Path, title: u32, state: &Mutex<State>, cancel: &AtomicBool) 
         }
         None => ("CPU", &[][..], format!("{deint},{}{tail}", scale(height))),
     };
+    // o logo entra depois do desentrelaçamento/escala e antes do fim que o encoder pede (VAAPI: hwupload)
+    let video = match &logo {
+        Some(l) => {
+            log(state, &format!("Marca d'água: {}", l.display()));
+            let main = filter.strip_suffix(tail).unwrap_or(&filter);
+            vec!["-i".into(), l.display().to_string(), "-filter_complex".into(), wm_graph(main, tail, height, &wm), "-map".into(), "[vout]".into()]
+        }
+        None => vec!["-map".into(), "0:v:0".into(), "-vf".into(), filter.clone()],
+    };
     log(state, &format!("Desentrelaçamento/escala: {dname}"));
     let kind = format!("{kind}, {} {enc}, {height}p", CODECS[codec]);
-    set(state, format!("Convertendo título {title} ({:.0} min, {kind})…", duration / 60.0), 0.0);
+    set(state, format!("Convertendo {label} ({kind})…"), job.done / job.total);
 
     let mut cmd = tool("ffmpeg");
     cmd.args(["-hide_banner", "-loglevel", "warning", "-nostdin", "-nostats", "-progress", "pipe:1"])
@@ -525,12 +664,13 @@ fn convert(input: &Path, title: u32, state: &Mutex<State>, cancel: &AtomicBool) 
         .args(*pre)
         .args(["-f", "dvdvideo", "-title", &title.to_string(), "-i"])
         .arg(input)
-        .args(["-map", "0:v:0", "-map", "0:a:0?", "-vf", &filter])
+        .args(&video)
+        .args(["-map", "0:a:0?"])
         .args(&enc_args)
         .args(["-c:a", "aac", "-b:a", "192k"])
         // faststart (índice no começo, toca antes de baixar tudo) só existe em MP4/MOV
         .args(if FORMATS[fmt] == "MKV" { &[][..] } else { &["-movflags", "+faststart"][..] })
-        .arg(&out)
+        .arg(out)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     log(state, &format!("$ {cmd:?}"));
@@ -556,13 +696,15 @@ fn convert(input: &Path, title: u32, state: &Mutex<State>, cancel: &AtomicBool) 
                 "total_size" => bytes = v.parse().unwrap_or(bytes),
                 "out_time_us" => {
                     p = v.parse::<f64>().map_or(p, |us| (us / 1e6 / duration).clamp(0.0, 1.0));
-                    // ritmo real até agora; só a partir de 1% pra não chutar
-                    let left = if p > 0.01 {
-                        format!("\n{}, arquivo final {}", eta(started.elapsed().as_secs_f64() * (1.0 - p) / p), size(bytes / p))
+                    // progresso de tudo (várias partes somadas); ritmo real até agora, só a partir de 1% pra não chutar
+                    let all = (job.done + p * duration) / job.total;
+                    let left = if all > 0.01 {
+                        let t = job.started.elapsed().as_secs_f64();
+                        format!("\n{}, arquivo final {}", eta(t * (1.0 - all) / all), size((job.bytes + bytes) / all))
                     } else {
                         String::new()
                     };
-                    set(state, format!("Convertendo título {title} ({kind})… {:.0}%{left}", p * 100.0), p);
+                    set(state, format!("Convertendo {label} ({kind})… {:.0}%{left}", all * 100.0), all);
                 }
                 "progress" => log(state, &format!("{:5.1}%  frame={frame}  fps={fps}  velocidade={speed}", p * 100.0)),
                 _ => {}
@@ -574,14 +716,14 @@ fn convert(input: &Path, title: u32, state: &Mutex<State>, cancel: &AtomicBool) 
     log(state, &format!("Tempo total: {:.0} s", started.elapsed().as_secs_f64()));
 
     if cancel.load(Ordering::SeqCst) {
-        std::fs::remove_file(&out).ok();
+        std::fs::remove_file(out).ok();
         return Err("Cancelado.".into());
     }
     if !status.success() {
-        std::fs::remove_file(&out).ok();
+        std::fs::remove_file(out).ok();
         return Err(format!("Falhou:\n{}", errs[errs.len().saturating_sub(3)..].join("\n")));
     }
-    Ok(out)
+    Ok(())
 }
 
 /// ~/.config/dvd2mp4.conf, %APPDATA%\dvd2mp4.conf ou ~/Library/Preferences/dvd2mp4.conf
@@ -601,7 +743,12 @@ fn config_path() -> Option<PathBuf> {
 fn settings_text() -> String {
     let i = |a: &AtomicUsize| a.load(Ordering::SeqCst);
     let dest = OUT_DIR.lock().unwrap().as_ref().map(|d| d.display().to_string()).unwrap_or_default();
-    format!("{}\n{}\n{}\n{}\n{dest}\n", i(&CODEC), i(&RES), i(&FMT), ENC_CHOICE.lock().unwrap())
+    let wm = WM.lock().unwrap().clone();
+    let logo = wm.path.as_ref().map(|d| d.display().to_string()).unwrap_or_default();
+    format!(
+        "{}\n{}\n{}\n{}\n{dest}\n{logo}\n{}\n{}\n{}\n{}\n",
+        i(&CODEC), i(&RES), i(&FMT), ENC_CHOICE.lock().unwrap(), wm.size, wm.opacity, wm.x, wm.y
+    )
 }
 
 /// Aplica um arquivo de configuração; linha inválida (arquivo antigo/editado) mantém o padrão.
@@ -617,6 +764,14 @@ fn apply_settings(text: &str) {
     }
     // pasta apagada/pendrive fora → volta pra ao lado do original
     *OUT_DIR.lock().unwrap() = l.next().map(PathBuf::from).filter(|d| d.is_dir());
+    let mut guard = WM.lock().unwrap();
+    let wm = &mut *guard; // campos emprestados separados no for abaixo
+    wm.path = l.next().map(PathBuf::from).filter(|p| p.is_file());
+    for (v, lo, hi) in [(&mut wm.size, 0.03, 0.5), (&mut wm.opacity, 0.1, 1.0), (&mut wm.x, 0.0, 1.0), (&mut wm.y, 0.0, 1.0)] {
+        if let Some(n) = l.next().and_then(|n| n.parse::<f64>().ok()).filter(|n| (lo..=hi).contains(n)) {
+            *v = n;
+        }
+    }
 }
 
 fn save_settings() {
@@ -624,6 +779,168 @@ fn save_settings() {
         p.parent().map(std::fs::create_dir_all);
         std::fs::write(p, settings_text()).ok();
     }
+}
+
+fn wm_label(b: &mut Button) {
+    match WM.lock().unwrap().path.as_ref().and_then(|p| p.file_name()) {
+        Some(n) => b.set_label(&format!("💧 Marca d'água: {}", n.to_string_lossy())),
+        None => b.set_label("💧 Marca d'água: nenhuma (clique para adicionar)"),
+    }
+    b.redraw();
+}
+
+const PREVIEW_H: u32 = 360;
+
+/// Quadro do DVD (ou um fundo cinza, sem DVD) na altura do preview, em PNG.
+fn preview_base(src: &Option<(PathBuf, u32, f64)>) -> Option<Vec<u8>> {
+    let vf = format!("bwdif=deint=interlaced,scale='trunc({PREVIEW_H}*dar/2)*2':{PREVIEW_H},setsar=1");
+    let grab = |args: Vec<String>| {
+        let out = tool("ffmpeg").args(["-v", "error", "-nostdin"]).args(&args).args(["-frames:v", "1", "-vf", &vf, "-f", "image2pipe", "-c:v", "png", "-"]).output().ok()?;
+        Some(out.stdout).filter(|b| !b.is_empty())
+    };
+    let gray = || grab(vec!["-f".into(), "lavfi".into(), "-i".into(), format!("color=c=0x404040:s=640x{PREVIEW_H}")]);
+    let Some((p, t, d)) = src else { return gray() };
+    // um pouco pra dentro do título (abertura costuma ser preta); se o trecho estiver ilegível, tenta o começo
+    [(d * 0.2).min(120.0), 0.0].iter().find_map(|ss| {
+        grab(vec!["-f".into(), "dvdvideo".into(), "-title".into(), t.to_string(), "-ss".into(), format!("{ss:.1}"), "-i".into(), p.display().to_string()])
+    }).or_else(gray)
+}
+
+/// Quadro de fundo com o logo aplicado pelo mesmo filtro da conversão: o preview é o resultado.
+fn preview_render(base: &Path, wm: &Watermark) -> Option<Vec<u8>> {
+    let logo = wm.path.as_ref().filter(|p| p.is_file())?;
+    let out = tool("ffmpeg")
+        .args(["-v", "error", "-nostdin", "-i"])
+        .arg(base)
+        .arg("-i")
+        .arg(logo)
+        .args(["-filter_complex", &wm_graph("null", "", PREVIEW_H, wm), "-map", "[vout]", "-frames:v", "1", "-f", "image2pipe", "-c:v", "png", "-"])
+        .output()
+        .ok()?;
+    Some(out.stdout).filter(|b| !b.is_empty())
+}
+
+fn watermark_window(src: Option<(PathBuf, u32, f64)>, mainbtn: Button) {
+    let mut win = Window::default().with_size(680, 560).with_label("Marca d'água");
+    let mut view = Frame::new(20, 20, 640, PREVIEW_H as i32, "Carregando o quadro do DVD…");
+    view.set_frame(FrameType::FlatBox);
+    view.set_color(Color::from_rgb(10, 10, 10));
+    let mut pickb = Button::new(20, 395, 180, 30, "🖼 Escolher imagem…");
+    let mut clear = Button::new(210, 395, 100, 30, "Remover");
+    let mut hint = Frame::new(320, 395, 340, 30, "Clique ou arraste no vídeo para posicionar");
+    hint.set_label_size(13);
+    hint.set_label_color(Color::from_rgb(160, 160, 160));
+    let wm0 = WM.lock().unwrap().clone();
+    let mut size = HorNiceSlider::new(130, 445, 530, 24, "Tamanho");
+    size.set_bounds(0.03, 0.5);
+    size.set_value(wm0.size);
+    let mut opacity = HorNiceSlider::new(130, 485, 530, 24, "Opacidade");
+    opacity.set_bounds(0.1, 1.0);
+    opacity.set_value(wm0.opacity);
+    for sl in [&mut size, &mut opacity] {
+        sl.set_align(Align::Left);
+        sl.set_label_size(15);
+        sl.set_color(Color::from_rgb(60, 60, 60));
+        sl.set_selection_color(Color::from_rgb(0, 92, 128));
+        sl.set_frame(FrameType::RFlatBox);
+        sl.set_trigger(CallbackTrigger::Release);
+    }
+    let mut done = Button::new(560, 520, 100, 30, "Pronto");
+    for b in [&mut pickb, &mut clear, &mut done] {
+        b.set_frame(FrameType::RFlatBox);
+        b.set_down_frame(FrameType::RFlatBox);
+        b.set_color(Color::from_rgb(60, 60, 60));
+        b.set_selection_color(Color::from_rgb(90, 90, 90));
+        b.set_label_size(15);
+    }
+    win.end();
+    win.make_modal(true);
+    win.show();
+    app::flush();
+
+    // shortcut: base no temp do sistema (~200 KB); arquivos de vídeo nunca passam por aqui
+    let base = std::env::temp_dir().join("dvd2mp4-preview.png");
+    if let Some(png) = preview_base(&src) {
+        std::fs::write(&base, png).ok();
+    }
+    // desenha o preview; guarda o tamanho da imagem pra converter clique em posição
+    let shown: Rc<RefCell<(i32, i32)>> = Default::default();
+    let redraw = {
+        let (mut view, base, shown, mut mainbtn) = (view.clone(), base.clone(), shown.clone(), mainbtn.clone());
+        move || {
+            let wm = WM.lock().unwrap().clone();
+            let png = preview_render(&base, &wm).or_else(|| std::fs::read(&base).ok());
+            match png.and_then(|b| PngImage::from_data(&b).ok()) {
+                Some(img) => {
+                    *shown.borrow_mut() = (img.w(), img.h());
+                    view.set_label("");
+                    view.set_image(Some(img));
+                }
+                None => view.set_label("Não consegui gerar o preview."),
+            }
+            view.redraw();
+            wm_label(&mut mainbtn);
+            save_settings();
+        }
+    };
+    redraw.clone()();
+
+    let mut rd = redraw.clone();
+    pickb.set_callback(move |_| {
+        let mut c = dialog::NativeFileChooser::new(dialog::NativeFileChooserType::BrowseFile);
+        c.set_filter("Imagem\t*.{png,PNG,jpg,JPG,jpeg,JPEG,webp,WEBP,bmp,BMP}");
+        c.show();
+        if !c.filename().as_os_str().is_empty() {
+            WM.lock().unwrap().path = Some(c.filename());
+            rd();
+        }
+    });
+    let mut rd = redraw.clone();
+    clear.set_callback(move |_| {
+        WM.lock().unwrap().path = None;
+        rd();
+    });
+    let mut rd = redraw.clone();
+    size.set_callback(move |s| {
+        WM.lock().unwrap().size = s.value();
+        rd();
+    });
+    let mut rd = redraw.clone();
+    opacity.set_callback(move |s| {
+        WM.lock().unwrap().opacity = s.value();
+        rd();
+    });
+    // clique/arraste: o centro do logo vai pra onde o mouse está
+    let mut rd = redraw.clone();
+    let mut last = std::time::Instant::now();
+    view.handle(move |f, ev| {
+        if !matches!(ev, Event::Push | Event::Drag | Event::Released) {
+            return false;
+        }
+        let (iw, ih) = *shown.borrow();
+        let wm = WM.lock().unwrap().clone();
+        let Some(logo) = wm.path.as_ref().and_then(|p| SharedImage::load(p).ok()) else { return true };
+        if iw == 0 || ih == 0 || logo.h() == 0 {
+            return true;
+        }
+        let (ox, oy) = (f.x() + (f.w() - iw) / 2, f.y() + (f.h() - ih) / 2);
+        let lh = ih as f64 * wm.size;
+        let lw = lh * logo.w() as f64 / logo.h() as f64;
+        let place = |m: i32, o: i32, full: i32, l: f64| ((m - o) as f64 - l / 2.0) / (full as f64 - l).max(1.0);
+        {
+            let mut w = WM.lock().unwrap();
+            w.x = place(app::event_x(), ox, iw, lw).clamp(0.0, 1.0);
+            w.y = place(app::event_y(), oy, ih, lh).clamp(0.0, 1.0);
+        }
+        // arrastando: no máximo ~6 previews por segundo (cada um é um ffmpeg)
+        if ev != Event::Drag || last.elapsed().as_millis() > 150 {
+            rd();
+            last = std::time::Instant::now();
+        }
+        true
+    });
+    let mut w = win.clone();
+    done.set_callback(move |_| w.hide());
 }
 
 fn main() {
@@ -651,7 +968,7 @@ fn main() {
     let shared: Shared = Default::default();
     let selected: Rc<RefCell<Option<PathBuf>>> = Default::default();
 
-    let mut win = Window::default().with_size(520, 460).with_label("DVD para MP4");
+    let mut win = Window::default().with_size(520, 500).with_label("DVD para MP4");
     let mut title = Frame::new(0, 12, 520, 34, "DVD → MP4 (59,94 fps)");
     title.set_label_size(20);
     title.set_label_color(Color::White);
@@ -716,30 +1033,31 @@ fn main() {
         RES.store(c.value().max(0) as usize, Ordering::SeqCst);
         save_settings();
     });
-    let mut bar = Progress::new(20, 330, 480, 22, "");
+    let mut wmbtn = Button::new(20, 326, 480, 30, "");
+    let mut bar = Progress::new(20, 370, 480, 22, "");
     bar.set_maximum(1.0);
     bar.set_frame(FrameType::RFlatBox);
     bar.set_color(Color::from_rgb(60, 60, 60));
     bar.set_selection_color(hover);
     bar.set_label_color(Color::White);
-    let mut status = Frame::new(20, 356, 480, 54, "");
+    let mut status = Frame::new(20, 396, 480, 54, "");
     status.set_align(Align::Inside | Align::Wrap | Align::Center);
-    let mut go = Button::new(20, 416, 120, 30, "▶ Iniciar");
+    let mut go = Button::new(20, 456, 120, 30, "▶ Iniciar");
     go.set_color(hover);
     go.set_selection_color(Color::from_rgb(0, 120, 165));
     go.set_label_color(Color::White);
     go.deactivate();
-    let mut cancel = Button::new(20, 416, 120, 30, "Cancelar");
-    let mut open = Button::new(150, 416, 200, 30, "Abrir pasta do vídeo");
-    let mut logbtn = Button::new(380, 416, 120, 30, "Ver log ▾");
-    for b in [&mut iso, &mut dir, &mut drive, &mut savebtn, &mut cancel, &mut open, &mut logbtn] {
+    let mut cancel = Button::new(20, 456, 120, 30, "Cancelar");
+    let mut open = Button::new(150, 456, 200, 30, "Abrir pasta do vídeo");
+    let mut logbtn = Button::new(380, 456, 120, 30, "Ver log ▾");
+    for b in [&mut iso, &mut dir, &mut drive, &mut savebtn, &mut wmbtn, &mut cancel, &mut open, &mut logbtn] {
         style(b);
     }
     go.set_frame(FrameType::RFlatBox);
     go.set_down_frame(FrameType::RFlatBox);
     go.set_label_size(15);
     let mut logbuf = TextBuffer::default();
-    let mut logview = TextDisplay::new(20, 460, 480, 250, "");
+    let mut logview = TextDisplay::new(20, 500, 480, 250, "");
     logview.set_buffer(logbuf.clone());
     logview.set_frame(FrameType::RFlatBox);
     logview.set_color(fill);
@@ -800,10 +1118,20 @@ fn main() {
     drive.set_callback(move |_| pk(DRIVE.into()));
     let (sh, ts) = (shared.clone(), titlesel.clone());
     go.set_callback(move |_| {
-        let picked = sh.0.lock().unwrap().titles.as_ref().and_then(|(p, t)| Some((p.clone(), t.get(ts.value().max(0) as usize)?.0)));
-        if let Some((p, title)) = picked {
-            start(p, title, &sh);
+        let picked = sh.0.lock().unwrap().titles.as_ref().and_then(|(p, t)| Some((p.clone(), pick_from(t, ts.value())?)));
+        if let Some((p, pick)) = picked {
+            start(p, pick, &sh);
         }
+    });
+    wm_label(&mut wmbtn);
+    let (st, ts) = (shared.0.clone(), titlesel.clone());
+    wmbtn.set_callback(move |b| {
+        // quadro de fundo: o título escolhido (ou o mais longo, nos modos "todos")
+        let src = st.lock().unwrap().titles.as_ref().and_then(|(p, t)| {
+            let i = usize::try_from(ts.value()).ok().filter(|i| *i < t.len()).unwrap_or(longest(t));
+            t.get(i).map(|&(n, d)| (p.clone(), n, d))
+        });
+        watermark_window(src, b.clone());
     });
     let flag = shared.1.clone();
     cancel.set_callback(move |_| flag.store(true, Ordering::SeqCst));
@@ -819,10 +1147,10 @@ fn main() {
     logbtn.set_callback(move |b| {
         if lv.visible() {
             lv.hide();
-            w.set_size(520, 460);
+            w.set_size(520, 500);
             b.set_label("Ver log ▾");
         } else {
-            w.set_size(520, 725);
+            w.set_size(520, 765);
             lv.show();
             b.set_label("Ocultar log ▴");
         }
@@ -890,7 +1218,14 @@ fn main() {
                 for (i, (n, d)) in t.iter().enumerate() {
                     titlesel.add_choice(&format!("Título {n} — {}{}", clock(*d), if i == best && t.len() > 1 { " (mais longo)" } else { "" }));
                 }
-                titlesel.set_value(best as i32);
+                if t.len() > 1 {
+                    let all: f64 = t.iter().filter(|x| real_titles(t).contains(&x.0)).map(|x| x.1).sum();
+                    titlesel.add_choice(&format!("Todos os títulos — um vídeo só ({})", clock(all)));
+                    titlesel.add_choice("Todos os títulos — um vídeo por título");
+                    titlesel.set_value(t.len() as i32); // DVD de gravador: cada programa é um título; o comum é querer tudo
+                } else {
+                    titlesel.set_value(best as i32);
+                }
             }
             titlesel.redraw();
             listed = fresh;
@@ -908,7 +1243,7 @@ fn main() {
         bar.set_value(s.progress);
         bar.set_label(&format!("{:.0}%", s.progress * 100.0));
         status.set_label(&s.msg);
-        for b in [&mut iso, &mut dir, &mut drive, &mut savebtn] {
+        for b in [&mut iso, &mut dir, &mut drive, &mut savebtn, &mut wmbtn] {
             if s.running { b.deactivate() } else { b.activate() }
         }
         for c in [&mut codec, &mut res, &mut fmt, &mut encsel] {
@@ -926,10 +1261,11 @@ mod tests {
     use super::*;
     #[test]
     fn output_names() {
-        assert_eq!(output_path(Path::new("/x/Filme.iso"), "mp4", None), PathBuf::from("/x/Filme.mp4"));
-        assert_eq!(output_path(Path::new("/x/Filme/VIDEO_TS"), "mkv", None), PathBuf::from("/x/Filme.mkv"));
-        assert_eq!(output_path(Path::new("/x/Filme"), "mov", None), PathBuf::from("/x/Filme.mov"));
-        assert_eq!(output_path(Path::new("/x/Filme/VIDEO_TS"), "mp4", Some(Path::new("/y"))), PathBuf::from("/y/Filme.mp4"));
+        assert_eq!(output_path(Path::new("/x/Filme.iso"), "", "mp4", None), PathBuf::from("/x/Filme.mp4"));
+        assert_eq!(output_path(Path::new("/x/Filme/VIDEO_TS"), "", "mkv", None), PathBuf::from("/x/Filme.mkv"));
+        assert_eq!(output_path(Path::new("/x/Filme"), "", "mov", None), PathBuf::from("/x/Filme.mov"));
+        assert_eq!(output_path(Path::new("/x/Filme/VIDEO_TS"), "", "mp4", Some(Path::new("/y"))), PathBuf::from("/y/Filme.mp4"));
+        assert_eq!(output_path(Path::new("/x/Filme.iso"), " - título 2", "mkv", None), PathBuf::from("/x/Filme - título 2.mkv"));
     }
 
     fn report(rep: [u32; 3], multi: [u32; 3]) -> String {
@@ -955,8 +1291,16 @@ mod tests {
         RES.store(std::env::var("RES").map_or(2, |c| c.parse().unwrap()), Ordering::SeqCst);
         let dvd = std::env::var("DVD").unwrap();
         let t = list_titles(Path::new(&dvd));
-        let title = std::env::var("TITLE").map_or(t[longest(&t)].0, |n| n.parse().unwrap());
-        let out = convert(Path::new(&dvd), title, &state, &AtomicBool::new(false));
+        if let Ok(logo) = std::env::var("LOGO") {
+            WM.lock().unwrap().path = Some(logo.into());
+        }
+        let pick = match std::env::var("TITLE").as_deref() {
+            Ok("todos") => Pick::Joined(real_titles(&t)),
+            Ok("cada") => Pick::Each(real_titles(&t)),
+            Ok(n) => Pick::One(n.parse().unwrap()),
+            Err(_) => Pick::One(t[longest(&t)].0),
+        };
+        let out = run(Path::new(&dvd), pick, &state, &AtomicBool::new(false));
         let s = state.lock().unwrap();
         println!("{}\nÚLTIMA MSG: {}", s.log, s.msg);
         let out = out.unwrap();
@@ -981,10 +1325,12 @@ mod tests {
     #[test]
     fn settings_roundtrip() {
         let tmp = std::env::temp_dir().display().to_string();
-        apply_settings(&format!("1\n0\n2\nCPU\n{tmp}\n"));
-        assert_eq!(settings_text(), format!("1\n0\n2\nCPU\n{tmp}\n"));
-        apply_settings("9\nlixo\n1\nPlacaInexistente\n/pasta/que/nao/existe\n"); // inválidos mantêm o padrão
-        assert_eq!(settings_text(), "1\n0\n1\nCPU\n\n");
+        let logo = std::env::current_exe().unwrap().display().to_string(); // qualquer arquivo que exista
+        apply_settings(&format!("1\n0\n2\nCPU\n{tmp}\n{logo}\n0.2\n0.5\n0\n1\n"));
+        assert_eq!(settings_text(), format!("1\n0\n2\nCPU\n{tmp}\n{logo}\n0.2\n0.5\n0\n1\n"));
+        // inválidos mantêm o padrão
+        apply_settings("9\nlixo\n1\nPlacaInexistente\n/pasta/que/nao/existe\n/logo/sumiu.png\n7\n0\n-1\nx\n");
+        assert_eq!(settings_text(), "1\n0\n1\nCPU\n\n\n0.2\n0.5\n0\n1\n");
         apply_settings("0\n2\n0\nAutomático\n");
     }
 
@@ -1023,6 +1369,44 @@ mod tests {
         let asset = if asset.is_empty() { "dvd2mp4-linux-x86_64.AppImage".into() } else { asset };
         let err = update(Path::new(&std::env::var("TARGET").unwrap()), &asset, &std::env::var("VERSION").unwrap());
         panic!("{err:?}");
+    }
+
+    /// `DVD=… LOGO=x.png OUT=preview.png cargo test real_preview -- --ignored`
+    #[test]
+    #[ignore]
+    fn real_preview() {
+        let dvd = PathBuf::from(std::env::var("DVD").unwrap());
+        let t = list_titles(&dvd);
+        let (n, d) = t[longest(&t)];
+        let out = PathBuf::from(std::env::var("OUT").unwrap());
+        let started = std::time::Instant::now();
+        std::fs::write(&out, preview_base(&Some((dvd, n, d))).unwrap()).unwrap();
+        println!("quadro do DVD: {:?}", started.elapsed());
+        let wm = Watermark { path: Some(std::env::var("LOGO").unwrap().into()), size: 0.15, opacity: 0.7, x: 0.97, y: 0.04 };
+        let started = std::time::Instant::now();
+        let png = preview_render(&out, &wm).unwrap();
+        println!("preview com logo: {:?}", started.elapsed());
+        std::fs::write(&out, png).unwrap();
+    }
+
+    #[test]
+    fn watermark_graph() {
+        let wm = Watermark { path: None, size: 0.1, opacity: 0.5, x: 1.0, y: 0.0 };
+        let g = wm_graph("bwdif,scale=x", ",format=nv12,hwupload", 1440, &wm);
+        assert!(g.starts_with("[0:v:0]bwdif,scale=x[v0];[1:v]format=rgba,scale=-1:144,colorchannelmixer=aa=0.50[wm]"), "{g}");
+        assert!(g.ends_with("overlay=x=(main_w-overlay_w)*1.0000:y=(main_h-overlay_h)*0.0000,format=nv12,hwupload[vout]"), "{g}");
+    }
+
+    #[test]
+    fn title_picks() {
+        let t = [(1, 2.0), (2, 600.0), (3, 300.0)];
+        assert_eq!(real_titles(&t), [2, 3]); // o de 2 s (menu) fica de fora
+        assert_eq!(real_titles(&[(1, 1.0)]), [1]);
+        assert_eq!(pick_from(&t, 0), Some(Pick::One(1)));
+        assert_eq!(pick_from(&t, 3), Some(Pick::Joined(vec![2, 3])));
+        assert_eq!(pick_from(&t, 4), Some(Pick::Each(vec![2, 3])));
+        assert_eq!(pick_from(&t, 5), None);
+        assert_eq!(pick_from(&t, -1), None);
     }
 
     #[test]
