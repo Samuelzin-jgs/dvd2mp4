@@ -110,7 +110,7 @@ jobs:
             # ícone e fundo já vêm em PNG no repositório: o librsvg no Mac Intel compila do zero (~1 h)
             # (gerados com rsvg-convert a partir de ci/dvd2mp4.svg e ci/dmg-fundo.svg)
             iconutil -c icns ci/icon.iconset -o "$app/Resources/dvd2mp4.icns"
-            v=${GITHUB_REF_NAME#v}
+            v=$(grep -m1 "^version" Cargo.toml | cut -d\" -f2) # da tag não: build à mão tem nome de branch
             cat > "$app/Info.plist" <<PLIST
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
