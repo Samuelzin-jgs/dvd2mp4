@@ -168,19 +168,23 @@ struct State {
     running: bool,
     output: Option<PathBuf>,
     log: String,
+    /// Títulos (número, segundos) da fonte escolhida, lidos em segundo plano ao escolher.
+    titles: Option<(PathBuf, Vec<(u32, f64)>)>,
 }
 
 type Shared = (Arc<Mutex<State>>, Arc<AtomicBool>);
 
-fn start(input: PathBuf, (state, cancel): &Shared) {
-    if state.lock().unwrap().running {
+fn start(input: PathBuf, title: u32, (state, cancel): &Shared) {
+    let mut s = state.lock().unwrap();
+    if s.running {
         return;
     }
     cancel.store(false, Ordering::SeqCst);
-    *state.lock().unwrap() = State { msg: "Lendo o DVD…".into(), running: true, ..Default::default() };
+    *s = State { msg: "Lendo o DVD…".into(), running: true, titles: s.titles.take(), ..Default::default() };
+    drop(s);
     let (state, cancel) = (state.clone(), cancel.clone());
     std::thread::spawn(move || {
-        let result = convert(&input, &state, &cancel);
+        let result = convert(&input, title, &state, &cancel);
         let mut s = state.lock().unwrap();
         s.running = false;
         match result {
@@ -335,10 +339,19 @@ fn detect(input: &Path, title: u32, duration: f64) -> (&'static str, &'static st
 }
 
 /// O filme costuma ser o título mais longo; o título 1 às vezes é só uma vinheta.
-fn longest_title(input: &Path) -> Option<(u32, f64)> {
-    (1..=99)
-        .map_while(|t| title_duration(input, t, false).map(|d| (t, d)))
-        .max_by(|a, b| a.1.total_cmp(&b.1))
+fn list_titles(input: &Path) -> Vec<(u32, f64)> {
+    (1..=99).map_while(|t| title_duration(input, t, false).map(|d| (t, d))).collect()
+}
+
+/// Índice do título mais longo (o filme/programa principal, escolhido por padrão).
+fn longest(titles: &[(u32, f64)]) -> usize {
+    (0..titles.len()).max_by(|&a, &b| titles[a].1.total_cmp(&titles[b].1)).unwrap_or(0)
+}
+
+/// 607.5 → "10:07", 5653.5 → "1:34:13"
+fn clock(secs: f64) -> String {
+    let s = secs as u64;
+    if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
 }
 
 fn output_path(input: &Path, ext: &str, dest: Option<&Path>) -> PathBuf {
@@ -377,19 +390,19 @@ fn dirs_videos() -> PathBuf {
         .unwrap_or(home)
 }
 
-fn convert(input: &Path, state: &Mutex<State>, cancel: &AtomicBool) -> Result<PathBuf, String> {
+fn convert(input: &Path, title: u32, state: &Mutex<State>, cancel: &AtomicBool) -> Result<PathBuf, String> {
     let (codec, fmt) = (CODEC.load(Ordering::SeqCst), FMT.load(Ordering::SeqCst));
     if CODECS[codec] == "AV1" && FORMATS[fmt] == "MOV" {
         return Err("AV1 não funciona em MOV.\nEscolha MP4 ou MKV, ou outro codec.".into());
     }
     log(state, &format!("Entrada: {}", input.display()));
-    let (title, duration) = longest_title(input)
+    let duration = title_duration(input, title, false)
         .ok_or("Não consegui ler isso como DVD.\nUse uma ISO de DVD, uma pasta VIDEO_TS ou um disco no leitor.")?;
     // no leitor físico o preindex leria o disco inteiro (minutos); em ISO/pasta custa menos de 1 s
     let duration = if input.starts_with("/dev") { duration } else { title_duration(input, title, true).unwrap_or(duration) };
     let dest = OUT_DIR.lock().unwrap().clone();
     let out = output_path(input, &FORMATS[fmt].to_lowercase(), dest.as_deref());
-    log(state, &format!("Título mais longo: {title} ({:.0} min)", duration / 60.0));
+    log(state, &format!("Título {title} ({})", clock(duration)));
     set(state, format!("Analisando o tipo de gravação (título {title})…"), 0.0);
     let (kind, deint) = detect(input, title, duration);
     log(state, &format!("Tipo de gravação: {kind}"));
@@ -547,7 +560,7 @@ fn main() {
     let shared: Shared = Default::default();
     let selected: Rc<RefCell<Option<PathBuf>>> = Default::default();
 
-    let mut win = Window::default().with_size(520, 420).with_label("DVD para MP4");
+    let mut win = Window::default().with_size(520, 460).with_label("DVD para MP4");
     let mut title = Frame::new(0, 12, 520, 34, "DVD → MP4 (59,94 fps)");
     title.set_label_size(20);
     title.set_label_color(Color::White);
@@ -599,7 +612,9 @@ fn main() {
             save_settings();
         }
     });
-    for c in [&mut codec, &mut res, &mut fmt, &mut encsel] {
+    let mut titlesel = Choice::new(72, 286, 428, 30, "Título:");
+    titlesel.deactivate();
+    for c in [&mut codec, &mut res, &mut fmt, &mut encsel, &mut titlesel] {
         c.set_frame(FrameType::RFlatBox);
         c.set_down_frame(FrameType::RFlatBox);
         c.set_color(Color::from_rgb(60, 60, 60));
@@ -610,22 +625,22 @@ fn main() {
         RES.store(c.value().max(0) as usize, Ordering::SeqCst);
         save_settings();
     });
-    let mut bar = Progress::new(20, 290, 480, 22, "");
+    let mut bar = Progress::new(20, 330, 480, 22, "");
     bar.set_maximum(1.0);
     bar.set_frame(FrameType::RFlatBox);
     bar.set_color(Color::from_rgb(60, 60, 60));
     bar.set_selection_color(hover);
     bar.set_label_color(Color::White);
-    let mut status = Frame::new(20, 316, 480, 54, "");
+    let mut status = Frame::new(20, 356, 480, 54, "");
     status.set_align(Align::Inside | Align::Wrap | Align::Center);
-    let mut go = Button::new(20, 376, 120, 30, "▶ Iniciar");
+    let mut go = Button::new(20, 416, 120, 30, "▶ Iniciar");
     go.set_color(hover);
     go.set_selection_color(Color::from_rgb(0, 120, 165));
     go.set_label_color(Color::White);
     go.deactivate();
-    let mut cancel = Button::new(20, 376, 120, 30, "Cancelar");
-    let mut open = Button::new(150, 376, 200, 30, "Abrir pasta do vídeo");
-    let mut logbtn = Button::new(380, 376, 120, 30, "Ver log ▾");
+    let mut cancel = Button::new(20, 416, 120, 30, "Cancelar");
+    let mut open = Button::new(150, 416, 200, 30, "Abrir pasta do vídeo");
+    let mut logbtn = Button::new(380, 416, 120, 30, "Ver log ▾");
     for b in [&mut iso, &mut dir, &mut drive, &mut savebtn, &mut cancel, &mut open, &mut logbtn] {
         style(b);
     }
@@ -633,7 +648,7 @@ fn main() {
     go.set_down_frame(FrameType::RFlatBox);
     go.set_label_size(15);
     let mut logbuf = TextBuffer::default();
-    let mut logview = TextDisplay::new(20, 420, 480, 250, "");
+    let mut logview = TextDisplay::new(20, 460, 480, 250, "");
     logview.set_buffer(logbuf.clone());
     logview.set_frame(FrameType::RFlatBox);
     logview.set_color(fill);
@@ -649,11 +664,28 @@ fn main() {
         drive.hide();
     }
     let pick = {
-        let (sel, mut d, mut g) = (selected.clone(), drop.clone(), go.clone());
+        let (sel, mut d, st) = (selected.clone(), drop.clone(), shared.0.clone());
         move |p: PathBuf| {
+            let mut s = st.lock().unwrap();
+            if s.running {
+                return; // arrastar outro DVD no meio da conversão não troca nada
+            }
             d.set_label(&format!("✔ {}\n\nescolha as opções e clique em Iniciar", p.display()));
-            g.activate();
-            *sel.borrow_mut() = Some(p);
+            *sel.borrow_mut() = Some(p.clone());
+            s.titles = None;
+            s.msg = "Lendo os títulos do DVD…".into();
+            let st = st.clone();
+            std::thread::spawn(move || {
+                let t = list_titles(&p);
+                let mut s = st.lock().unwrap();
+                s.msg = match t.len() {
+                    0 => "Não consegui ler isso como DVD.\nUse uma ISO de DVD, uma pasta VIDEO_TS ou um disco no leitor.".into(),
+                    1 => String::new(),
+                    n => format!("{n} títulos no DVD — o mais longo já está escolhido."),
+                };
+                s.titles = Some((p, t));
+                app::awake();
+            });
         }
     };
     let mut pk = pick.clone();
@@ -675,10 +707,11 @@ fn main() {
     });
     let mut pk = pick.clone();
     drive.set_callback(move |_| pk(DRIVE.into()));
-    let (sh, sel) = (shared.clone(), selected.clone());
+    let (sh, ts) = (shared.clone(), titlesel.clone());
     go.set_callback(move |_| {
-        if let Some(p) = sel.borrow().clone() {
-            start(p, &sh);
+        let picked = sh.0.lock().unwrap().titles.as_ref().and_then(|(p, t)| Some((p.clone(), t.get(ts.value().max(0) as usize)?.0)));
+        if let Some((p, title)) = picked {
+            start(p, title, &sh);
         }
     });
     let flag = shared.1.clone();
@@ -695,10 +728,10 @@ fn main() {
     logbtn.set_callback(move |b| {
         if lv.visible() {
             lv.hide();
-            w.set_size(520, 420);
+            w.set_size(520, 460);
             b.set_label("Ver log ▾");
         } else {
-            w.set_size(520, 685);
+            w.set_size(520, 725);
             lv.show();
             b.set_label("Ocultar log ▴");
         }
@@ -730,8 +763,24 @@ fn main() {
 
     // o worker chama app::awake() a cada mudança; aqui só espelha o estado nos widgets
     let mut shown = 0; // bytes do log já copiados pro painel
+    let mut listed: Option<(PathBuf, Vec<(u32, f64)>)> = None; // títulos que estão na caixa
     while app.wait() {
         let s = shared.0.lock().unwrap();
+        // só aceita a lista da fonte escolhida agora (uma leitura antiga pode chegar atrasada)
+        let fresh = s.titles.clone().filter(|(p, _)| selected.borrow().as_ref() == Some(p));
+        if fresh != listed {
+            titlesel.clear();
+            if let Some((_, t)) = &fresh {
+                let best = longest(t);
+                for (i, (n, d)) in t.iter().enumerate() {
+                    titlesel.add_choice(&format!("Título {n} — {}{}", clock(*d), if i == best && t.len() > 1 { " (mais longo)" } else { "" }));
+                }
+                titlesel.set_value(best as i32);
+            }
+            titlesel.redraw();
+            listed = fresh;
+        }
+        let ready = listed.as_ref().is_some_and(|(_, t)| !t.is_empty());
         if s.log.len() < shown {
             logbuf.set_text(""); // nova conversão zerou o log
             shown = 0;
@@ -750,6 +799,7 @@ fn main() {
         for c in [&mut codec, &mut res, &mut fmt, &mut encsel] {
             if s.running { c.deactivate() } else { c.activate() }
         }
+        if ready && !s.running { titlesel.activate(); go.activate() } else { titlesel.deactivate(); go.deactivate() }
         if s.running || s.progress > 0.0 { bar.show() } else { bar.hide() }
         if s.running { cancel.show(); go.hide() } else { cancel.hide(); go.show() }
         if !s.running && s.output.is_some() { open.show() } else { open.hide() }
@@ -788,7 +838,10 @@ mod tests {
         *ENC_CHOICE.lock().unwrap() = std::env::var("ENC").map_or("Automático", |e| e.leak());
         FMT.store(std::env::var("FMT").map_or(0, |c| c.parse().unwrap()), Ordering::SeqCst);
         RES.store(std::env::var("RES").map_or(2, |c| c.parse().unwrap()), Ordering::SeqCst);
-        let out = convert(Path::new(&std::env::var("DVD").unwrap()), &state, &AtomicBool::new(false));
+        let dvd = std::env::var("DVD").unwrap();
+        let t = list_titles(Path::new(&dvd));
+        let title = std::env::var("TITLE").map_or(t[longest(&t)].0, |n| n.parse().unwrap());
+        let out = convert(Path::new(&dvd), title, &state, &AtomicBool::new(false));
         let s = state.lock().unwrap();
         println!("{}\nÚLTIMA MSG: {}", s.log, s.msg);
         let out = out.unwrap();
@@ -836,6 +889,14 @@ mod tests {
         std::fs::set_permissions(&exe, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         assert!(Command::new(&exe).arg("-version").output().unwrap().status.success());
         assert_eq!(embedded_ffmpeg(), Some(exe)); // segunda vez reaproveita
+    }
+
+    #[test]
+    fn titles_and_clock() {
+        assert_eq!(longest(&[(1, 607.5), (2, 5653.5), (3, 30.0)]), 1);
+        assert_eq!(longest(&[]), 0);
+        assert_eq!(clock(607.5), "10:07");
+        assert_eq!(clock(5653.5), "1:34:13");
     }
 
     #[test]
