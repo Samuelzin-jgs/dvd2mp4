@@ -454,7 +454,57 @@ fn detect(input: &Path, title: u32, duration: f64) -> (&'static str, &'static st
 
 /// O filme costuma ser o título mais longo; o título 1 às vezes é só uma vinheta.
 fn list_titles(input: &Path) -> Vec<(u32, f64)> {
-    (1..=99).map_while(|t| title_duration(input, t, false).map(|d| (t, d))).collect()
+    // ISO/pasta: 8 ffmpeg de cada vez (22 títulos: 13 s → ~2 s); leitor físico: um por vez, senão a cabeça fica pulando
+    let batch = if input.starts_with("/dev") { 1 } else { 8 };
+    let mut all: Vec<(u32, f64)> = Vec::new();
+    'probe: for start in (1..=99u32).step_by(batch) {
+        let ts: Vec<u32> = (start..(start + batch as u32).min(100)).collect();
+        for (&t, d) in ts.iter().zip(par(&ts, batch, |t| title_duration(input, t, false))) {
+            match d {
+                Some(d) => all.push((t, d)),
+                None => break 'probe, // títulos são numerados sem buracos
+            }
+        }
+    }
+    // quadro só dos que têm outro título com a mesma duração
+    let twins: Vec<(u32, f64)> = all.iter().filter(|a| all.iter().any(|b| b.0 != a.0 && (b.1 - a.1).abs() < 0.5)).copied().collect();
+    let ids: Vec<u32> = twins.iter().map(|x| x.0).collect();
+    let hashes: Vec<Option<String>> = par(&ids, batch, |t| frame_md5(input, t, twins.iter().find(|x| x.0 == t).unwrap().1));
+    let hashes: std::collections::HashMap<u32, Option<String>> = ids.into_iter().zip(hashes).collect();
+    unique_titles(&all, |t, _| hashes.get(&t).cloned().flatten())
+}
+
+/// `f` pra cada item, `batch` threads de cada vez, resultados na ordem.
+fn par<T: Send>(items: &[u32], batch: usize, f: impl Fn(u32) -> T + Sync) -> Vec<T> {
+    let f = &f;
+    items.chunks(batch).flat_map(|c| std::thread::scope(|s| c.iter().map(|&t| s.spawn(move || f(t))).collect::<Vec<_>>().into_iter().map(|h| h.join().unwrap()).collect::<Vec<_>>())).collect()
+}
+
+/// Alguns DVDs (gravadores, menus "assistir tudo") têm títulos que apontam pro mesmo conteúdo.
+/// Mesma duração + mesmo quadro = cópia; fica o primeiro. Só compara quadros quando a duração bate.
+fn unique_titles(titles: &[(u32, f64)], mut hash: impl FnMut(u32, f64) -> Option<String>) -> Vec<(u32, f64)> {
+    let mut seen: Vec<(u32, f64)> = Vec::new();
+    let mut hashes = std::collections::HashMap::new();
+    let mut h = |t: u32, d: f64| hashes.entry(t).or_insert_with(|| hash(t, d)).clone();
+    for &(t, d) in titles {
+        let twins: Vec<_> = seen.iter().filter(|s| (s.1 - d).abs() < 0.5).copied().collect();
+        let copy = twins.iter().any(|&(st, sd)| h(t, d).is_some_and(|a| Some(a) == h(st, sd)));
+        if !copy {
+            seen.push((t, d));
+        }
+    }
+    seen
+}
+
+/// MD5 de um quadro do meio do título (sem decodificar o resto).
+fn frame_md5(input: &Path, title: u32, dur: f64) -> Option<String> {
+    let out = tool("ffmpeg")
+        .args(["-v", "error", "-nostdin", "-f", "dvdvideo", "-title", &title.to_string(), "-ss", &format!("{:.1}", (dur * 0.4).min(60.0)), "-i"])
+        .arg(input)
+        .args(["-map", "0:v:0", "-frames:v", "1", "-f", "md5", "-"])
+        .output()
+        .ok()?;
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|m| m.starts_with("MD5="))
 }
 
 /// Item da caixa "Título" → o que converter (depois dos títulos vêm "todos juntos" e "todos separados").
@@ -1445,6 +1495,28 @@ mod tests {
         let g = wm_graph("bwdif,scale=x", ",format=nv12,hwupload", 1440, &wm);
         assert!(g.starts_with("[0:v:0]bwdif,scale=x[v0];[1:v]format=rgba,scale=-1:144,colorchannelmixer=aa=0.50[wm]"), "{g}");
         assert!(g.ends_with("overlay=x=(main_w-overlay_w)*1.0000:y=(main_h-overlay_h)*0.0000,format=nv12,hwupload[vout]"), "{g}");
+    }
+
+    /// `DVD=… cargo test real_title_list -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn real_title_list() {
+        let started = std::time::Instant::now();
+        let t = list_titles(Path::new(&std::env::var("DVD").unwrap()));
+        println!("{} títulos únicos em {:?}: {:?}", t.len(), started.elapsed(), t.iter().map(|x| x.0).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn duplicate_titles() {
+        // 1..3 e depois os mesmos de novo (como o V141.ISO); o 4 tem a duração do 2 mas outro conteúdo
+        let t = [(1, 174.0), (2, 64.0), (3, 195.5), (4, 64.0), (5, 174.0), (6, 64.0), (7, 195.5)];
+        let content = |n: u32| match n { 1 | 5 => "a", 2 | 6 => "b", 3 | 7 => "c", _ => "d" };
+        let mut calls = 0;
+        let u = unique_titles(&t, |n, _| { calls += 1; Some(content(n).into()) });
+        assert_eq!(u, [(1, 174.0), (2, 64.0), (3, 195.5), (4, 64.0)]);
+        assert_eq!(calls, 7); // cada título no máximo uma vez
+        assert_eq!(unique_titles(&t[..2], |_, _| unreachable!()), &t[..2]); // durações diferentes: nem compara
+        assert_eq!(unique_titles(&[(1, 9.0), (2, 9.0)], |_, _| None), [(1, 9.0), (2, 9.0)]); // sem quadro: mantém
     }
 
     #[test]
