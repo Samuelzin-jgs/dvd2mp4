@@ -1,6 +1,6 @@
 // DVD → MP4 1440p 59,94fps. Toda a conversão é feita pelo ffmpeg (demuxer dvdvideo).
 #![windows_subsystem = "windows"]
-use fltk::{app, button::Button, menu::Choice, dialog, enums::{Align, CallbackTrigger, Color, ColorDepth, Event, Font, FrameType}, frame::Frame, image::{PngImage, SharedImage, SvgImage}, misc::Progress, prelude::*, text::{TextBuffer, TextDisplay}, valuator::HorNiceSlider, window::Window};
+use fltk::{app, button::{Button, CheckButton}, menu::Choice, dialog, enums::{Align, CallbackTrigger, Color, ColorDepth, Event, Font, FrameType}, frame::Frame, image::{PngImage, SharedImage, SvgImage}, misc::Progress, prelude::*, text::{TextBuffer, TextDisplay}, valuator::HorNiceSlider, window::Window};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -121,13 +121,15 @@ static OUT_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 /// Logo por cima do vídeo. Tamanho = altura do logo / altura do vídeo; x, y = posição de 0 (esquerda/topo) a 1.
 #[derive(Clone, Debug, PartialEq)]
 struct Watermark {
+    /// Cópia da última imagem escolhida (pasta de configuração): fica guardada mesmo desligada.
     path: Option<PathBuf>,
+    on: bool,
     size: f64,
     opacity: f64,
     x: f64,
     y: f64,
 }
-static WM: Mutex<Watermark> = Mutex::new(Watermark { path: None, size: 0.12, opacity: 0.8, x: 0.97, y: 0.04 });
+static WM: Mutex<Watermark> = Mutex::new(Watermark { path: None, on: false, size: 0.12, opacity: 0.8, x: 0.97, y: 0.04 });
 
 /// filter_complex com o logo: entrada 0 = DVD (passa por `main`), entrada 1 = imagem. `tail` é o fim exigido pelo encoder.
 fn wm_graph(main: &str, tail: &str, h: u32, wm: &Watermark) -> String {
@@ -682,7 +684,7 @@ fn convert(input: &Path, title: u32, duration: f64, out: &Path, label: &str, job
     log(state, &format!("Resolução: {height}p"));
     // entrelaçado: tenta desentrelaçar na placa de vídeo; filme/progressivo e plano B ficam na CPU
     let wm = WM.lock().unwrap().clone();
-    let logo = wm.path.clone().filter(|p| p.is_file());
+    let logo = wm.path.clone().filter(|p| wm.on && p.is_file());
     let gpu = if deint == BWDIF {
         gpu_deint(enc, height, tail)
             .into_iter()
@@ -802,8 +804,8 @@ fn settings_text() -> String {
     let wm = WM.lock().unwrap().clone();
     let logo = wm.path.as_ref().map(|d| d.display().to_string()).unwrap_or_default();
     format!(
-        "{}\n{}\n{}\n{}\n{dest}\n{logo}\n{}\n{}\n{}\n{}\n",
-        i(&CODEC), i(&RES), i(&FMT), ENC_CHOICE.lock().unwrap(), wm.size, wm.opacity, wm.x, wm.y
+        "{}\n{}\n{}\n{}\n{dest}\n{logo}\n{}\n{}\n{}\n{}\n{}\n",
+        i(&CODEC), i(&RES), i(&FMT), ENC_CHOICE.lock().unwrap(), wm.size, wm.opacity, wm.x, wm.y, u8::from(wm.on)
     )
 }
 
@@ -828,6 +830,8 @@ fn apply_settings(text: &str) {
             *v = n;
         }
     }
+    // configuração sem essa linha (v0.3.0 antiga): ligada se tinha imagem
+    wm.on = wm.path.is_some() && l.next().is_none_or(|v| v == "1");
 }
 
 fn save_settings() {
@@ -838,7 +842,8 @@ fn save_settings() {
 }
 
 fn wm_label(b: &mut Button) {
-    match WM.lock().unwrap().path.as_ref().and_then(|p| p.file_name()) {
+    let wm = WM.lock().unwrap().clone();
+    match wm.path.as_ref().filter(|_| wm.on).and_then(|p| p.file_name()) {
         Some(n) => b.set_label(&format!("💧 Marca d'água: {}", n.to_string_lossy())),
         None => b.set_label("💧 Marca d'água: nenhuma (opcional)"),
     }
@@ -885,7 +890,7 @@ fn preview_base(src: &Option<(PathBuf, u32, f64)>) -> Option<Vec<u8>> {
 
 /// Quadro de fundo com o logo aplicado pelo mesmo filtro da conversão: o preview é o resultado.
 fn preview_render(base: &Path, wm: &Watermark) -> Option<Vec<u8>> {
-    let logo = wm.path.as_ref().filter(|p| p.is_file())?;
+    let logo = wm.path.as_ref().filter(|p| wm.on && p.is_file())?;
     let out = tool("ffmpeg")
         .args(["-v", "error", "-nostdin", "-i"])
         .arg(base)
@@ -897,14 +902,36 @@ fn preview_render(base: &Path, wm: &Watermark) -> Option<Vec<u8>> {
     Some(out.stdout).filter(|b| !b.is_empty())
 }
 
+/// Guarda uma cópia da imagem na pasta de configuração (SVG vira PNG), apagando a anterior:
+/// a última imagem continua lá mesmo se o original for apagado ou movido.
+fn keep_logo(dir: &Path, file: &Path) -> Result<PathBuf, String> {
+    let name = file.file_name().ok_or("Arquivo inválido.")?;
+    let svg = file.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg"));
+    let kept = if svg { dir.join(name).with_extension("png") } else { dir.join(name) };
+    let tmp = dir.with_extension("novo"); // monta ao lado e troca: se falhar, a anterior continua
+    std::fs::remove_dir_all(&tmp).ok();
+    std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+    let staged = tmp.join(kept.file_name().unwrap());
+    let ok = if svg { svg_to_png(file, &staged).is_some() } else { std::fs::copy(file, &staged).is_ok() };
+    if !ok {
+        std::fs::remove_dir_all(&tmp).ok();
+        return Err(if svg { "Não consegui ler esse SVG. Tente exportar como PNG.".into() } else { "Não consegui copiar essa imagem.".into() });
+    }
+    std::fs::remove_dir_all(dir).ok();
+    std::fs::rename(&tmp, dir).map_err(|e| e.to_string())?;
+    Ok(kept)
+}
+
 fn watermark_window(src: Option<(PathBuf, u32, f64)>, mainbtn: Button) {
     let mut win = Window::default().with_size(680, 640).with_label("Marca d'água");
     let mut view = Frame::new(20, 20, 640, PREVIEW_H as i32, "Carregando o quadro do DVD…");
     view.set_frame(FrameType::FlatBox);
     view.set_color(Color::from_rgb(10, 10, 10));
     let mut pickb = Button::new(20, 395, 180, 30, "🖼 Escolher imagem…");
-    let mut clear = Button::new(210, 395, 100, 30, "Remover");
-    let mut hint = Frame::new(320, 395, 340, 30, "Clique ou arraste no vídeo para posicionar");
+    let mut use_check = CheckButton::new(210, 395, 190, 30, " Usar marca d'água");
+    use_check.set_label_size(15);
+    use_check.set_checked(WM.lock().unwrap().on);
+    let mut hint = Frame::new(400, 395, 260, 30, "Clique ou arraste no vídeo");
     hint.set_label_size(13);
     hint.set_label_color(Color::from_rgb(160, 160, 160));
     let wm0 = WM.lock().unwrap().clone();
@@ -929,7 +956,7 @@ fn watermark_window(src: Option<(PathBuf, u32, f64)>, mainbtn: Button) {
         sl.set_trigger(CallbackTrigger::Release);
     }
     let mut done = Button::new(560, 600, 100, 30, "Pronto");
-    for b in [&mut pickb, &mut clear, &mut done] {
+    for b in [&mut pickb, &mut done] {
         b.set_frame(FrameType::RFlatBox);
         b.set_down_frame(FrameType::RFlatBox);
         b.set_color(Color::from_rgb(60, 60, 60));
@@ -969,30 +996,39 @@ fn watermark_window(src: Option<(PathBuf, u32, f64)>, mainbtn: Button) {
     redraw.clone()();
 
     let mut rd = redraw.clone();
+    let use_it = use_check.clone();
     pickb.set_callback(move |_| {
         let mut c = dialog::NativeFileChooser::new(dialog::NativeFileChooserType::BrowseFile);
         c.set_filter("Imagem\t*.{png,PNG,svg,SVG,jpg,JPG,jpeg,JPEG,webp,WEBP,bmp,BMP}");
         c.show();
-        let mut file = c.filename();
+        let file = c.filename();
         if file.as_os_str().is_empty() {
             return;
         }
-        if file.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg")) {
-            // vira um PNG guardado junto da configuração; editar o SVG depois pede escolher de novo
-            let Some(png) = config_path().map(|c| c.with_file_name("dvd2mp4-logo.png")) else { return };
-            png.parent().map(std::fs::create_dir_all);
-            if svg_to_png(&file, &png).is_none() {
-                dialog::alert_default("Não consegui ler esse SVG. Tente exportar como PNG.");
+        let dir = config_path().map(|c| c.with_file_name("dvd2mp4-logo"));
+        match dir.ok_or_else(|| "Sem pasta de configuração.".to_string()).and_then(|d| keep_logo(&d, &file)) {
+            Ok(kept) => {
+                let mut w = WM.lock().unwrap();
+                w.path = Some(kept);
+                w.on = true;
+            }
+            Err(e) => {
+                dialog::alert_default(&e);
                 return;
             }
-            file = png;
         }
-        WM.lock().unwrap().path = Some(file);
+        use_it.set_checked(true);
         rd();
     });
     let mut rd = redraw.clone();
-    clear.set_callback(move |_| {
-        WM.lock().unwrap().path = None;
+    use_check.set_callback(move |c| {
+        let mut w = WM.lock().unwrap();
+        if w.path.is_none() {
+            c.set_checked(false); // sem imagem ainda: escolher uma liga sozinho
+            return;
+        }
+        w.on = c.is_checked();
+        drop(w);
         rd();
     });
     let mut rd = redraw.clone();
@@ -1025,7 +1061,7 @@ fn watermark_window(src: Option<(PathBuf, u32, f64)>, mainbtn: Button) {
         }
         let (iw, ih) = *shown.borrow();
         let wm = WM.lock().unwrap().clone();
-        let Some(logo) = wm.path.as_ref().and_then(|p| SharedImage::load(p).ok()) else { return true };
+        let Some(logo) = wm.path.as_ref().filter(|_| wm.on).and_then(|p| SharedImage::load(p).ok()) else { return true };
         if iw == 0 || ih == 0 || logo.h() == 0 {
             return true;
         }
@@ -1402,7 +1438,9 @@ mod tests {
         let dvd = std::env::var("DVD").unwrap();
         let t = list_titles(Path::new(&dvd));
         if let Ok(logo) = std::env::var("LOGO") {
-            WM.lock().unwrap().path = Some(logo.into());
+            let mut w = WM.lock().unwrap();
+            w.path = Some(logo.into());
+            w.on = true;
         }
         let pick = match std::env::var("TITLE").as_deref() {
             Ok("todos") => Pick::Joined(real_titles(&t)),
@@ -1436,11 +1474,13 @@ mod tests {
     fn settings_roundtrip() {
         let tmp = std::env::temp_dir().display().to_string();
         let logo = std::env::current_exe().unwrap().display().to_string(); // qualquer arquivo que exista
-        apply_settings(&format!("1\n0\n2\nCPU\n{tmp}\n{logo}\n0.2\n0.5\n0\n1\n"));
-        assert_eq!(settings_text(), format!("1\n0\n2\nCPU\n{tmp}\n{logo}\n0.2\n0.5\n0\n1\n"));
+        apply_settings(&format!("1\n0\n2\nCPU\n{tmp}\n{logo}\n0.2\n0.5\n0\n1\n0\n"));
+        assert_eq!(settings_text(), format!("1\n0\n2\nCPU\n{tmp}\n{logo}\n0.2\n0.5\n0\n1\n0\n")); // desligada, imagem guardada
+        apply_settings(&format!("1\n0\n2\nCPU\n{tmp}\n{logo}\n0.2\n0.5\n0\n1\n")); // config antiga sem a linha: liga
+        assert!(WM.lock().unwrap().on);
         // inválidos mantêm o padrão
         apply_settings("9\nlixo\n1\nPlacaInexistente\n/pasta/que/nao/existe\n/logo/sumiu.png\n7\n0\n-1\nx\n");
-        assert_eq!(settings_text(), "1\n0\n1\nCPU\n\n\n0.2\n0.5\n0\n1\n");
+        assert_eq!(settings_text(), "1\n0\n1\nCPU\n\n\n0.2\n0.5\n0\n1\n0\n");
         apply_settings("0\n2\n0\nAutomático\n");
     }
 
@@ -1492,11 +1532,30 @@ mod tests {
         let started = std::time::Instant::now();
         std::fs::write(&out, preview_base(&Some((dvd, n, d))).unwrap()).unwrap();
         println!("quadro do DVD: {:?}", started.elapsed());
-        let wm = Watermark { path: Some(std::env::var("LOGO").unwrap().into()), size: 0.15, opacity: 0.7, x: 0.97, y: 0.04 };
+        let wm = Watermark { path: Some(std::env::var("LOGO").unwrap().into()), on: true, size: 0.15, opacity: 0.7, x: 0.97, y: 0.04 };
         let started = std::time::Instant::now();
         let png = preview_render(&out, &wm).unwrap();
         println!("preview com logo: {:?}", started.elapsed());
         std::fs::write(&out, png).unwrap();
+    }
+
+    #[test]
+    fn logo_copy_survives() {
+        let base = std::env::temp_dir().join("dvd2mp4-teste-keep");
+        std::fs::remove_dir_all(&base).ok();
+        std::fs::create_dir_all(&base).unwrap();
+        let (dir, a, b) = (base.join("logo"), base.join("a.png"), base.join("b.png"));
+        std::fs::write(&a, "A").unwrap();
+        std::fs::write(&b, "B").unwrap();
+        let ka = keep_logo(&dir, &a).unwrap();
+        std::fs::remove_file(&a).unwrap(); // original apagado: a cópia continua
+        assert_eq!(std::fs::read_to_string(&ka).unwrap(), "A");
+        let kb = keep_logo(&dir, &b).unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1); // só a última fica
+        assert_eq!(std::fs::read_to_string(&kb).unwrap(), "B");
+        assert!(keep_logo(&dir, &base.join("sumiu.png")).is_err());
+        assert_eq!(std::fs::read_to_string(&kb).unwrap(), "B"); // falha não apaga a anterior
+        std::fs::remove_dir_all(&base).ok();
     }
 
     #[test]
@@ -1512,7 +1571,7 @@ mod tests {
 
     #[test]
     fn watermark_graph() {
-        let wm = Watermark { path: None, size: 0.1, opacity: 0.5, x: 1.0, y: 0.0 };
+        let wm = Watermark { path: None, on: true, size: 0.1, opacity: 0.5, x: 1.0, y: 0.0 };
         let g = wm_graph("bwdif,scale=x", ",format=nv12,hwupload", 1440, &wm);
         assert!(g.starts_with("[0:v:0]bwdif,scale=x[v0];[1:v]format=rgba,scale=-1:144,colorchannelmixer=aa=0.50[wm]"), "{g}");
         assert!(g.ends_with("overlay=x=(main_w-overlay_w)*1.0000:y=(main_h-overlay_h)*0.0000,format=nv12,hwupload[vout]"), "{g}");
