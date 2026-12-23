@@ -17,12 +17,12 @@ J=$(sysctl -n hw.ncpu)
 get() { curl -fsSL "$1" | tar x${2:-J}; }
 
 get https://download.videolan.org/pub/videolan/libdvdread/6.1.3/libdvdread-6.1.3.tar.bz2 j
-(cd libdvdread-6.1.3 && ./configure "${HOSTARG[@]}" --prefix="$P" --disable-shared --enable-static && make -j"$J" install)
+(cd libdvdread-6.1.3 && ./configure ${HOSTARG[@]+"${HOSTARG[@]}"} --prefix="$P" --disable-shared --enable-static && make -j"$J" install)
 get https://download.videolan.org/pub/videolan/libdvdnav/6.1.1/libdvdnav-6.1.1.tar.bz2 j
-(cd libdvdnav-6.1.1 && ./configure "${HOSTARG[@]}" --prefix="$P" --disable-shared --enable-static && make -j"$J" install)
+(cd libdvdnav-6.1.1 && ./configure ${HOSTARG[@]+"${HOSTARG[@]}"} --prefix="$P" --disable-shared --enable-static && make -j"$J" install)
 
 git clone -q --depth 1 -b stable https://code.videolan.org/videolan/x264.git
-(cd x264 && ./configure "${HOSTARG[@]}" --prefix="$P" --enable-static --enable-pic --disable-cli && make -j"$J" install)
+(cd x264 && ./configure ${HOSTARG[@]+"${HOSTARG[@]}"} --prefix="$P" --enable-static --enable-pic --disable-cli && make -j"$J" install)
 
 get https://bitbucket.org/multicoreware/x265_git/downloads/x265_4.1.tar.gz z
 # x265 4.1 ainda pede comportamento OLD de políticas que o CMake 4 removeu
@@ -47,7 +47,7 @@ get https://ffmpeg.org/releases/ffmpeg-8.0.tar.xz
 cd ffmpeg-8.0
 # --disable-* evitam pegar dylibs do Homebrew do runner, que não existem no Mac do usuário
 FFCROSS=(); [ -n "$CROSS" ] && FFCROSS=(--enable-cross-compile --arch="$ARCH" --target-os=darwin)
-./configure "${FFCROSS[@]}" --cc="clang -arch $ARCH" --cxx="clang++ -arch $ARCH" --prefix="$P" --pkg-config-flags=--static --extra-cflags="-I$P/include" --extra-ldflags="-L$P/lib" \
+./configure ${FFCROSS[@]+"${FFCROSS[@]}"} --cc="clang -arch $ARCH" --cxx="clang++ -arch $ARCH" --prefix="$P" --pkg-config-flags=--static --extra-cflags="-I$P/include" --extra-ldflags="-L$P/lib" \
   --enable-gpl --enable-static --disable-shared --disable-ffplay --disable-doc --disable-debug \
   --enable-libx264 --enable-libx265 --enable-libsvtav1 --enable-libdvdnav --enable-libdvdread --enable-videotoolbox \
   --disable-lzma --disable-sdl2 --disable-xlib --disable-libxcb --disable-iconv \
