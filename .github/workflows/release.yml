@@ -31,7 +31,8 @@ jobs:
           - { name: windows-x86_64, os: windows-latest,   target: x86_64-pc-windows-msvc,    ff: btbn, ffname: win64 }
           - { name: windows-arm64,  os: windows-11-arm,   target: aarch64-pc-windows-msvc,   ff: btbn, ffname: winarm64 }
           - { name: macos-x86_64,   os: macos-15-intel,   target: x86_64-apple-darwin,       ff: build }
-          - { name: macos-arm64,    os: macos-latest,     target: aarch64-apple-darwin,      ff: build }
+          # ARM gerado no Mac Intel: a fila de Mac ARM do GitHub vive sem máquina (dez/2026, 6+ cancelamentos seguidos)
+          - { name: macos-arm64,    os: macos-15-intel,   target: aarch64-apple-darwin,      ff: build, cross: arm64 }
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -63,12 +64,14 @@ jobs:
               cp ffcache/ffmpeg pkg/
             else
               brew install nasm pkg-config
-              ci/ffmpeg-macos.sh pkg
+              ARCH="${{ matrix.cross }}" ci/ffmpeg-macos.sh pkg
               mkdir -p ffcache && cp pkg/ffmpeg ffcache/
             fi
             cd ff
           fi
           cd ../pkg && chmod +x ff* && ls -la
+          # cruzado (ARM num Mac Intel): o script já conferiu arquitetura e componentes; aqui não dá pra executar
+          if [ -n "${{ matrix.cross }}" ]; then exit 0; fi
           # sem o demuxer dvdvideo o app não serve pra nada: falha aqui em vez de publicar quebrado
           # (saída em arquivo: grep -q num pipe com pipefail pode falhar por SIGPIPE)
           ./ffmpeg -hide_banner -h demuxer=dvdvideo > ../demux.txt; grep -q title ../demux.txt
