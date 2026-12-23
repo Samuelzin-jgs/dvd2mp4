@@ -82,14 +82,9 @@ jobs:
             bundle="dmg/DVD para MP4.app" && app="$bundle/Contents"
             mkdir -p "$app/MacOS" "$app/Resources"
             mv pkg/dvd2mp4 pkg/ffmpeg "$app/MacOS/"
-            brew install librsvg
-            # ícone .icns a partir do SVG do projeto
-            mkdir icon.iconset
-            for s in 16 32 128 256 512; do
-              rsvg-convert -w $s -h $s ci/dvd2mp4.svg -o icon.iconset/icon_${s}x${s}.png
-              rsvg-convert -w $((s*2)) -h $((s*2)) ci/dvd2mp4.svg -o icon.iconset/icon_${s}x${s}@2x.png
-            done
-            iconutil -c icns icon.iconset -o "$app/Resources/dvd2mp4.icns"
+            # ícone e fundo já vêm em PNG no repositório: o librsvg no Mac Intel compila do zero (~1 h)
+            # (gerados com rsvg-convert a partir de ci/dvd2mp4.svg e ci/dmg-fundo.svg)
+            iconutil -c icns ci/icon.iconset -o "$app/Resources/dvd2mp4.icns"
             v=${GITHUB_REF_NAME#v}
             cat > "$app/Info.plist" <<PLIST
           <?xml version="1.0" encoding="UTF-8"?>
@@ -110,9 +105,8 @@ jobs:
             # assinatura ad-hoc: sem ela o Mac ARM diz que o app "está danificado"
             codesign --force --deep -s - "$bundle" && codesign -v "$bundle"
             # .dmg com fundo, seta e atalho pra Aplicativos
-            rsvg-convert ci/dmg-fundo.svg -o fundo.png
             python3 -m venv venv && venv/bin/pip install -q dmgbuild
-            venv/bin/dmgbuild -s ci/dmg.py -D app="$bundle" -D bg=fundo.png "DVD para MP4" $out
+            venv/bin/dmgbuild -s ci/dmg.py -D app="$bundle" -D bg=ci/dmg-fundo.png "DVD para MP4" $out
             hdiutil verify $out
           fi
           echo "OUT=$out" >> $GITHUB_ENV
