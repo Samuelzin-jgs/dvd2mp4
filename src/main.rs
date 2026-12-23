@@ -14,7 +14,7 @@ const FORMATS: [&str; 3] = ["MP4", "MKV", "MOV"];
 static FMT: AtomicUsize = AtomicUsize::new(0);
 
 /// (altura, bitrate que o YouTube recomenda pra 60fps em Mbps)
-const RESOLUTIONS: [(u32, f64); 3] = [(720, 7.5), (1080, 12.0), (1440, 24.0)];
+const RESOLUTIONS: [(u32, f64); 4] = [(720, 7.5), (1080, 12.0), (1440, 24.0), (2160, 53.0)];
 /// Resolução escolhida na janela (índice em RESOLUTIONS); padrão 1440p.
 static RES: AtomicUsize = AtomicUsize::new(2);
 
@@ -400,13 +400,23 @@ fn embedded_ffmpeg() -> Option<PathBuf> {
 fn title_duration(input: &Path, title: u32, preindex: bool) -> Option<f64> {
     // ffmpeg sem saída sempre "falha"; o que importa é a linha Duration (ausente se o título não existe).
     // Sem ffprobe: o exe do Windows embute um binário só.
-    let out = tool("ffmpeg")
-        .args(["-hide_banner", "-nostdin", "-f", "dvdvideo", "-preindex", if preindex { "1" } else { "0" }])
-        .args(["-title", &title.to_string(), "-i"])
-        .arg(input)
-        .output()
-        .ok()?;
+    let mut cmd = tool("ffmpeg");
+    cmd.args(["-hide_banner", "-nostdin"]);
+    if !is_video_file(input) {
+        cmd.args(["-preindex", if preindex { "1" } else { "0" }]);
+    }
+    let out = cmd.args(src_args(input, title)).arg("-i").arg(input).output().ok()?;
     parse_duration(&String::from_utf8_lossy(&out.stderr))
+}
+
+/// MKV/VOB/MPG solto (ex.: DVD remuxado pelo MakeMKV) é lido direto, como um título só; ISO, pasta e leitor vão pelo dvdvideo.
+fn is_video_file(p: &Path) -> bool {
+    p.is_file() && !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("iso"))
+}
+
+/// Args antes do -i que escolhem o título.
+fn src_args(input: &Path, title: u32) -> Vec<String> {
+    if is_video_file(input) { vec![] } else { vec!["-f".into(), "dvdvideo".into(), "-title".into(), title.to_string()] }
 }
 
 /// "  Duration: 00:12:41.76, start: ..." → 761.76
@@ -447,7 +457,9 @@ fn classify(idet: &str) -> (&'static str, &'static str) {
 fn detect(input: &Path, title: u32, duration: f64) -> (&'static str, &'static str) {
     let start = (duration * 0.3).min(300.0);
     let out = tool("ffmpeg")
-        .args(["-hide_banner", "-nostdin", "-f", "dvdvideo", "-title", &title.to_string(), "-i"])
+        .args(["-hide_banner", "-nostdin"])
+        .args(src_args(input, title))
+        .arg("-i")
         .arg(input)
         .args(["-map", "0:v:0", "-vf", &format!("trim=start={start},idet"), "-frames:v", "2000", "-f", "null", "-"])
         .output();
@@ -456,6 +468,9 @@ fn detect(input: &Path, title: u32, duration: f64) -> (&'static str, &'static st
 
 /// O filme costuma ser o título mais longo; o título 1 às vezes é só uma vinheta.
 fn list_titles(input: &Path) -> Vec<(u32, f64)> {
+    if is_video_file(input) {
+        return title_duration(input, 1, false).map(|d| vec![(1, d)]).unwrap_or_default();
+    }
     // ISO/pasta: 8 ffmpeg de cada vez (22 títulos: 13 s → ~2 s); leitor físico: um por vez, senão a cabeça fica pulando
     let batch = if input.starts_with("/dev") { 1 } else { 8 };
     let mut all: Vec<(u32, f64)> = Vec::new();
@@ -501,7 +516,9 @@ fn unique_titles(titles: &[(u32, f64)], mut hash: impl FnMut(u32, f64) -> Option
 /// MD5 de um quadro do meio do título (sem decodificar o resto).
 fn frame_md5(input: &Path, title: u32, dur: f64) -> Option<String> {
     let out = tool("ffmpeg")
-        .args(["-v", "error", "-nostdin", "-f", "dvdvideo", "-title", &title.to_string(), "-ss", &format!("{:.1}", (dur * 0.4).min(60.0)), "-i"])
+        .args(["-v", "error", "-nostdin"])
+        .args(src_args(input, title))
+        .args(["-ss", &format!("{:.1}", (dur * 0.4).min(60.0)), "-i"])
         .arg(input)
         .args(["-map", "0:v:0", "-frames:v", "1", "-f", "md5", "-"])
         .output()
@@ -600,7 +617,7 @@ fn run(input: &Path, pick: Pick, state: &Mutex<State>, cancel: &AtomicBool) -> R
         Pick::Joined(v) => (v, true, false),
         Pick::Each(v) => (v, false, true),
     };
-    let unreadable = "Não consegui ler isso como DVD.\nUse uma ISO de DVD, uma pasta VIDEO_TS ou um disco no leitor.";
+    let unreadable = "Não consegui ler isso como DVD.\nUse uma ISO de DVD, uma pasta VIDEO_TS, um MKV do DVD ou um disco no leitor.";
     let mut durs = Vec::new();
     for &t in &titles {
         let d = title_duration(input, t, false).ok_or(unreadable)?;
@@ -720,7 +737,8 @@ fn convert(input: &Path, title: u32, duration: f64, out: &Path, label: &str, job
     cmd.args(["-hide_banner", "-loglevel", "warning", "-nostdin", "-nostats", "-progress", "pipe:1"])
         .args(dpre)
         .args(*pre)
-        .args(["-f", "dvdvideo", "-title", &title.to_string(), "-i"])
+        .args(src_args(input, title))
+        .arg("-i")
         .arg(input)
         .args(&video)
         .args(["-map", "0:a:0?"])
@@ -884,7 +902,7 @@ fn preview_base(src: &Option<(PathBuf, u32, f64)>) -> Option<Vec<u8>> {
     let Some((p, t, d)) = src else { return gray() };
     // um pouco pra dentro do título (abertura costuma ser preta); se o trecho estiver ilegível, tenta o começo
     [(d * 0.2).min(120.0), 0.0].iter().find_map(|ss| {
-        grab(vec!["-f".into(), "dvdvideo".into(), "-title".into(), t.to_string(), "-ss".into(), format!("{ss:.1}"), "-i".into(), p.display().to_string()])
+        grab([src_args(p, *t), vec!["-ss".into(), format!("{ss:.1}"), "-i".into(), p.display().to_string()]].concat())
     }).or_else(gray)
 }
 
@@ -1116,12 +1134,12 @@ fn main() {
     let mut title = Frame::new(0, 12, 520, 34, "DVD → MP4 (59,94 fps)");
     title.set_label_size(20);
     title.set_label_color(Color::White);
-    let mut drop = Frame::new(20, 55, 480, 90, "Arraste aqui uma ISO ou pasta do DVD");
+    let mut drop = Frame::new(20, 55, 480, 90, "Arraste aqui uma ISO, pasta ou MKV do DVD");
     drop.set_frame(FrameType::RFlatBox);
     drop.set_color(fill);
     drop.set_label_size(17);
     drop.set_align(Align::Inside | Align::Wrap | Align::Center);
-    let mut iso = Button::new(20, 160, 150, 36, "📀 Abrir ISO…");
+    let mut iso = Button::new(20, 160, 150, 36, "📀 ISO ou MKV…");
     let mut dir = Button::new(180, 160, 150, 36, "📁 Abrir pasta…");
     let mut drive = Button::new(340, 160, 160, 36, "💿 Ler do DVD");
     let mut codec = Choice::new(72, 206, 95, 30, "Codec:");
@@ -1232,7 +1250,7 @@ fn main() {
                 let t = list_titles(&p);
                 let mut s = st.lock().unwrap();
                 s.msg = match t.len() {
-                    0 => "Não consegui ler isso como DVD.\nUse uma ISO de DVD, uma pasta VIDEO_TS ou um disco no leitor.".into(),
+                    0 => "Não consegui ler isso como DVD.\nUse uma ISO de DVD, uma pasta VIDEO_TS, um MKV do DVD ou um disco no leitor.".into(),
                     1 => String::new(),
                     n => format!("{n} títulos no DVD — o mais longo já está escolhido."),
                 };
@@ -1244,7 +1262,7 @@ fn main() {
     let mut pk = pick.clone();
     iso.set_callback(move |_| {
         let mut c = dialog::NativeFileChooser::new(dialog::NativeFileChooserType::BrowseFile);
-        c.set_filter("ISO de DVD\t*.{iso,ISO}");
+        c.set_filter("ISO ou vídeo do DVD\t*.{iso,ISO,mkv,MKV,vob,VOB,mpg,MPG,mpeg,MPEG}");
         c.show();
         if !c.filename().as_os_str().is_empty() {
             pk(c.filename());
@@ -1431,6 +1449,17 @@ mod tests {
     }
 
     /// Conversão real: DVD=/caminho [CODEC=0|1|2] [RES=0|1|2] [FMT=0|1|2] [ENC=NVIDIA|CPU|…] cargo test --release -- --ignored --nocapture
+    #[test]
+    fn video_file_input() {
+        let mkv = std::env::temp_dir().join("dvd2mp4-teste.mkv");
+        std::fs::write(&mkv, b"x").unwrap();
+        assert!(src_args(&mkv, 3).is_empty()); // MKV solto: sem dvdvideo/título
+        assert_eq!(src_args(&std::env::temp_dir(), 3), ["-f", "dvdvideo", "-title", "3"]); // pasta VIDEO_TS
+        std::fs::rename(&mkv, mkv.with_extension("ISO")).unwrap();
+        assert_eq!(src_args(&mkv.with_extension("ISO"), 1)[1], "dvdvideo");
+        std::fs::remove_file(mkv.with_extension("ISO")).ok();
+    }
+
     #[test]
     #[ignore]
     fn real_dvd() {
