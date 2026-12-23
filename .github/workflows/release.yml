@@ -7,7 +7,21 @@ permissions:
   contents: write
 
 jobs:
+  # a release nasce como rascunho: o pop-up de atualização (que olha /releases/latest) só a vê
+  # quando as 6 builds passarem e o job "publicar" lá embaixo rodar
+  rascunho:
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - run: gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --draft --title "$GITHUB_REF_NAME" --notes ""
+
   build:
+    needs: rascunho
+    # rascunho é pulado quando roda à mão (teste sem publicar); a build roda mesmo assim
+    if: ${{ !failure() && !cancelled() }}
+    timeout-minutes: 90 # nada fica horas travado (ex.: brew compilando dependência do zero)
     strategy:
       fail-fast: false
       matrix:
@@ -29,6 +43,11 @@ jobs:
           targets: ${{ matrix.target }}
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libx11-dev libxext-dev libxft-dev libxinerama-dev libxcursor-dev libxrender-dev libxfixes-dev libpango1.0-dev libgl1-mesa-dev libglu1-mesa-dev libwayland-dev wayland-protocols libxkbcommon-dev libdbus-1-dev
+      - if: matrix.ff == 'build'
+        uses: actions/cache@v4
+        with:
+          path: ffcache
+          key: ffmpeg-${{ matrix.name }}-${{ hashFiles('ci/ffmpeg-macos.sh') }}
       - name: ffmpeg estático
         run: |
           mkdir -p pkg ff && cd ff
@@ -37,10 +56,16 @@ jobs:
             if [ "$RUNNER_OS" = Windows ]; then curl -fsSL -o f.zip $base.zip && 7z x -y f.zip >/dev/null; else curl -fsSL $base.tar.xz | tar xJ; fi
             find . -path '*/bin/ff*' \( -name ffmpeg -o -name ffmpeg.exe \) -exec cp {} ../pkg/ \;
           else
-            # nenhum ffmpeg pronto pra Mac lê DVD: compila um estático (~20 min)
-            brew install nasm pkg-config
+            # nenhum ffmpeg pronto pra Mac lê DVD: compila um estático (~20 min), guardado no cache
+            # enquanto ci/ffmpeg-macos.sh não mudar
             cd ..
-            ci/ffmpeg-macos.sh pkg
+            if [ -x ffcache/ffmpeg ]; then
+              cp ffcache/ffmpeg pkg/
+            else
+              brew install nasm pkg-config
+              ci/ffmpeg-macos.sh pkg
+              mkdir -p ffcache && cp pkg/ffmpeg ffcache/
+            fi
             cd ff
           fi
           cd ../pkg && chmod +x ff* && ls -la
@@ -115,6 +140,16 @@ jobs:
           name: dvd2mp4-${{ matrix.name }}
           path: ${{ env.OUT }}
       - if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: ${{ env.OUT }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" "$OUT" --clobber -R "$GITHUB_REPOSITORY"
+
+  publicar:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      # só chega aqui com as 6 plataformas prontas; se uma falhar, "Re-run failed jobs" refaz ela e este job
+      - run: gh release edit "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --draft=false --latest
