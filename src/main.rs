@@ -1301,6 +1301,10 @@ fn main() {
         }
     });
 
+    // "Abrir com" / dois cliques numa ISO: o arquivo chega como argumento e já fica escolhido
+    if let Some(p) = std::env::args_os().nth(1).map(PathBuf::from).filter(|p| p.exists()) {
+        pick.clone()(p);
+    }
     let mut pk = pick.clone();
     let mut d = drop.clone();
     win.handle(move |_, ev| match ev {
