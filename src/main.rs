@@ -840,7 +840,7 @@ fn save_settings() {
 fn wm_label(b: &mut Button) {
     match WM.lock().unwrap().path.as_ref().and_then(|p| p.file_name()) {
         Some(n) => b.set_label(&format!("💧 Marca d'água: {}", n.to_string_lossy())),
-        None => b.set_label("💧 Marca d'água: nenhuma (clique para adicionar)"),
+        None => b.set_label("💧 Marca d'água: nenhuma (opcional)"),
     }
     b.redraw();
 }
@@ -898,7 +898,7 @@ fn preview_render(base: &Path, wm: &Watermark) -> Option<Vec<u8>> {
 }
 
 fn watermark_window(src: Option<(PathBuf, u32, f64)>, mainbtn: Button) {
-    let mut win = Window::default().with_size(680, 560).with_label("Marca d'água");
+    let mut win = Window::default().with_size(680, 640).with_label("Marca d'água");
     let mut view = Frame::new(20, 20, 640, PREVIEW_H as i32, "Carregando o quadro do DVD…");
     view.set_frame(FrameType::FlatBox);
     view.set_color(Color::from_rgb(10, 10, 10));
@@ -914,7 +914,13 @@ fn watermark_window(src: Option<(PathBuf, u32, f64)>, mainbtn: Button) {
     let mut opacity = HorNiceSlider::new(130, 485, 530, 24, "Opacidade");
     opacity.set_bounds(0.1, 1.0);
     opacity.set_value(wm0.opacity);
-    for sl in [&mut size, &mut opacity] {
+    let mut xs = HorNiceSlider::new(130, 525, 530, 24, "Horizontal");
+    xs.set_bounds(0.0, 1.0);
+    xs.set_value(wm0.x);
+    let mut ys = HorNiceSlider::new(130, 565, 530, 24, "Vertical");
+    ys.set_bounds(0.0, 1.0);
+    ys.set_value(wm0.y);
+    for sl in [&mut size, &mut opacity, &mut xs, &mut ys] {
         sl.set_align(Align::Left);
         sl.set_label_size(15);
         sl.set_color(Color::from_rgb(60, 60, 60));
@@ -922,7 +928,7 @@ fn watermark_window(src: Option<(PathBuf, u32, f64)>, mainbtn: Button) {
         sl.set_frame(FrameType::RFlatBox);
         sl.set_trigger(CallbackTrigger::Release);
     }
-    let mut done = Button::new(560, 520, 100, 30, "Pronto");
+    let mut done = Button::new(560, 600, 100, 30, "Pronto");
     for b in [&mut pickb, &mut clear, &mut done] {
         b.set_frame(FrameType::RFlatBox);
         b.set_down_frame(FrameType::RFlatBox);
@@ -999,9 +1005,20 @@ fn watermark_window(src: Option<(PathBuf, u32, f64)>, mainbtn: Button) {
         WM.lock().unwrap().opacity = s.value();
         rd();
     });
+    let mut rd = redraw.clone();
+    xs.set_callback(move |s| {
+        WM.lock().unwrap().x = s.value();
+        rd();
+    });
+    let mut rd = redraw.clone();
+    ys.set_callback(move |s| {
+        WM.lock().unwrap().y = s.value();
+        rd();
+    });
     // clique/arraste: o centro do logo vai pra onde o mouse está
     let mut rd = redraw.clone();
     let mut last = std::time::Instant::now();
+    let (mut xs, mut ys) = (xs.clone(), ys.clone());
     view.handle(move |f, ev| {
         if !matches!(ev, Event::Push | Event::Drag | Event::Released) {
             return false;
@@ -1020,6 +1037,8 @@ fn watermark_window(src: Option<(PathBuf, u32, f64)>, mainbtn: Button) {
             let mut w = WM.lock().unwrap();
             w.x = place(app::event_x(), ox, iw, lw).clamp(0.0, 1.0);
             w.y = place(app::event_y(), oy, ih, lh).clamp(0.0, 1.0);
+            xs.set_value(w.x); // os controles acompanham o arrasto
+            ys.set_value(w.y);
         }
         // arrastando: no máximo ~6 previews por segundo (cada um é um ffmpeg)
         if ev != Event::Drag || last.elapsed().as_millis() > 150 {
@@ -1213,6 +1232,7 @@ fn main() {
         }
     });
     wm_label(&mut wmbtn);
+    wmbtn.deactivate(); // até escolher um DVD
     let (st, ts) = (shared.0.clone(), titlesel.clone());
     wmbtn.set_callback(move |b| {
         // quadro de fundo: o título escolhido (ou o mais longo, nos modos "todos")
@@ -1332,13 +1352,14 @@ fn main() {
         bar.set_value(s.progress);
         bar.set_label(&format!("{:.0}%", s.progress * 100.0));
         status.set_label(&s.msg);
-        for b in [&mut iso, &mut dir, &mut drive, &mut savebtn, &mut wmbtn] {
+        for b in [&mut iso, &mut dir, &mut drive, &mut savebtn] {
             if s.running { b.deactivate() } else { b.activate() }
         }
         for c in [&mut codec, &mut res, &mut fmt, &mut encsel] {
             if s.running { c.deactivate() } else { c.activate() }
         }
-        if ready && !s.running { titlesel.activate(); go.activate() } else { titlesel.deactivate(); go.deactivate() }
+        // marca d'água só com DVD escolhido: o preview mostra um quadro dele
+        if ready && !s.running { titlesel.activate(); go.activate(); wmbtn.activate() } else { titlesel.deactivate(); go.deactivate(); wmbtn.deactivate() }
         if s.running || s.progress > 0.0 { bar.show() } else { bar.hide() }
         if s.running { cancel.show(); go.hide() } else { cancel.hide(); go.show() }
         if !s.running && s.output.is_some() { open.show() } else { open.hide() }
