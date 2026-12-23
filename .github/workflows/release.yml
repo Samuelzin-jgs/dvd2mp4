@@ -76,7 +76,29 @@ jobs:
             curl -fsSL -o appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-$(uname -m).AppImage
             chmod +x appimagetool && APPIMAGE_EXTRACT_AND_RUN=1 ./appimagetool --no-appstream AppDir $out
           else
-            (cd pkg && zip -q ../$out *)
+            # .app: executável solto no Finder abre num Terminal; dentro do bundle abre só a janela.
+            # O ffmpeg fica em Contents/MacOS, ao lado do app, onde o tool() procura.
+            app=pkg/dvd2mp4.app/Contents && mkdir -p $app/MacOS
+            mv pkg/dvd2mp4 pkg/ffmpeg $app/MacOS/
+            v=${GITHUB_REF_NAME#v}
+            cat > $app/Info.plist <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>CFBundleExecutable</key><string>dvd2mp4</string>
+            <key>CFBundleIdentifier</key><string>io.github.samuelzin-jgs.dvd2mp4</string>
+            <key>CFBundleName</key><string>DVD para MP4</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>$v</string>
+            <key>LSMinimumSystemVersion</key><string>11.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict></plist>
+          PLIST
+            plutil -lint $app/Info.plist
+            # assinatura ad-hoc: sem ela o Mac ARM diz que o app "está danificado"
+            codesign --force --deep -s - pkg/dvd2mp4.app && codesign -v pkg/dvd2mp4.app
+            (cd pkg && ditto -c -k --keepParent dvd2mp4.app ../$out)
+            (cd pkg && zip -q ../$out LEIA-ME.txt)
           fi
           echo "OUT=$out" >> $GITHUB_ENV
       - uses: actions/upload-artifact@v4
