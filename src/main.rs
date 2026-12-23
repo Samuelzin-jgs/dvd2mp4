@@ -170,6 +170,8 @@ struct State {
     log: String,
     /// Títulos (número, segundos) da fonte escolhida, lidos em segundo plano ao escolher.
     titles: Option<(PathBuf, Vec<(u32, f64)>)>,
+    /// Versão nova encontrada na checagem de atualização.
+    update: Option<String>,
 }
 
 type Shared = (Arc<Mutex<State>>, Arc<AtomicBool>);
@@ -256,11 +258,91 @@ fn tool(name: &str) -> Command {
         .ok()
         .and_then(|e| Some(e.parent()?.join(name).with_extension(std::env::consts::EXE_EXTENSION)))
         .filter(|p| p.exists());
+    quiet(bundled.map_or(name.into(), PathBuf::into_os_string))
+}
+
+/// Command sem janela de console no Windows.
+fn quiet(program: impl AsRef<std::ffi::OsStr>) -> Command {
     #[cfg_attr(not(windows), allow(unused_mut))]
-    let mut cmd = Command::new(bundled.map_or(name.into(), PathBuf::into_os_string));
+    let mut cmd = Command::new(program);
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000); // CREATE_NO_WINDOW
     cmd
+}
+
+const RELEASES: &str = "https://github.com/Samuelzin-jgs/dvd2mp4/releases";
+
+/// Arquivo instalado e o nome dele na release. None = build local (cargo run): nunca se atualiza.
+fn install_target() -> Option<(PathBuf, String)> {
+    let arch = if std::env::consts::ARCH == "aarch64" { "arm64" } else { "x86_64" };
+    if cfg!(target_os = "linux") {
+        Some((std::env::var_os("APPIMAGE")?.into(), format!("dvd2mp4-linux-{arch}.AppImage")))
+    } else if cfg!(windows) {
+        cfg!(feature = "embed-ffmpeg").then_some(())?;
+        Some((std::env::current_exe().ok()?, format!("dvd2mp4-windows-{arch}.exe")))
+    } else {
+        let exe = std::env::current_exe().ok()?; // X.app/Contents/MacOS/dvd2mp4
+        let app = exe.ancestors().nth(3).filter(|a| a.extension().is_some_and(|e| e == "app"))?;
+        Some((app.to_path_buf(), format!("dvd2mp4-macos-{arch}.zip")))
+    }
+}
+
+/// Versão da última release, pelo redirecionamento de /releases/latest (sem API, sem limite de acesso).
+/// curl vem no Windows 10+, no macOS e no Linux.
+fn latest_version() -> Option<String> {
+    let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let out = quiet("curl").args(["-sS", "--max-time", "10", "-o", null, "-w", "%{redirect_url}", &format!("{RELEASES}/latest")]).output().ok()?;
+    Some(String::from_utf8(out.stdout).ok()?.rsplit_once("/tag/v")?.1.trim().to_string()).filter(|v| !v.is_empty())
+}
+
+fn newer(latest: &str, current: &str) -> bool {
+    let v = |s: &str| s.split('.').map(|n| n.parse::<u32>().unwrap_or(0)).collect::<Vec<_>>();
+    v(latest) > v(current)
+}
+
+/// Baixa a release, troca o app instalado e abre a versão nova. Só volta se der erro.
+fn update(target: &Path, asset: &str, version: &str) -> Result<(), String> {
+    let tmp = target.with_extension("download"); // na mesma pasta: a troca é um rename
+    let ok = quiet("curl").args(["-fsSL", "--max-time", "900", "-o"]).arg(&tmp).arg(format!("{RELEASES}/download/v{version}/{asset}")).status();
+    if !ok.is_ok_and(|s| s.success()) {
+        std::fs::remove_file(&tmp).ok();
+        return Err("Não consegui baixar a atualização. Tente de novo mais tarde.".into());
+    }
+    let fail = |e: std::io::Error| format!("Não consegui instalar a atualização em {}:\n{e}", target.display());
+    if cfg!(target_os = "macos") {
+        let dir = target.with_extension("update");
+        std::fs::remove_dir_all(&dir).ok();
+        let unzipped = Command::new("ditto").args(["-x", "-k"]).arg(&tmp).arg(&dir).status().is_ok_and(|s| s.success());
+        std::fs::remove_file(&tmp).ok();
+        if !unzipped {
+            return Err("A atualização baixada veio corrompida.".into());
+        }
+        let old = target.with_extension("old");
+        std::fs::remove_dir_all(&old).ok();
+        std::fs::rename(target, &old).map_err(fail)?;
+        if let Err(e) = std::fs::rename(dir.join("dvd2mp4.app"), target) {
+            std::fs::rename(&old, target).ok(); // devolve o app antigo
+            return Err(fail(e));
+        }
+        std::fs::remove_dir_all(&old).ok();
+        std::fs::remove_dir_all(&dir).ok();
+        Command::new("open").arg("-n").arg(target).spawn().map_err(fail)?;
+    } else {
+        #[cfg(unix)]
+        std::fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o755)).map_err(fail)?;
+        // Windows não deixa sobrescrever o exe aberto, mas deixa renomear; o .old é apagado na próxima abertura
+        let old = target.with_extension("old.exe");
+        if cfg!(windows) {
+            std::fs::remove_file(&old).ok();
+            std::fs::rename(target, &old).map_err(fail)?;
+        }
+        if let Err(e) = std::fs::rename(&tmp, target) {
+            std::fs::rename(&old, target).ok();
+            return Err(fail(e));
+        }
+        Command::new(target).spawn().map_err(fail)?;
+    }
+    std::process::exit(0);
 }
 
 /// exe portátil do Windows: o ffmpeg vai dentro e é extraído uma vez pra %LOCALAPPDATA%\dvd2mp4.
@@ -275,6 +357,12 @@ fn embedded_ffmpeg() -> Option<PathBuf> {
         let tmp = exe.with_extension("tmp"); // rename atômico: nunca fica um exe pela metade
         std::fs::write(&tmp, FFMPEG).ok()?;
         std::fs::rename(&tmp, &exe).ok()?;
+        // versões antigas do ffmpeg extraído (~180 MB cada) ficariam acumulando a cada atualização
+        for old in std::fs::read_dir(&dir).ok()?.flatten().map(|e| e.path()) {
+            if old != exe && old.file_name().is_some_and(|n| n.to_string_lossy().starts_with("ffmpeg-")) {
+                std::fs::remove_file(old).ok();
+            }
+        }
     }
     Some(exe)
 }
@@ -542,6 +630,9 @@ fn main() {
     if let Some(text) = config_path().and_then(|p| std::fs::read_to_string(p).ok()) {
         apply_settings(&text);
     }
+    if let Some((target, _)) = install_target() {
+        std::fs::remove_file(target.with_extension("old.exe")).ok(); // sobra da última atualização no Windows
+    }
     let app = app::App::default().with_scheme(app::Scheme::Gtk);
     // tema escuro com as cores do egui
     app::background(27, 27, 27);
@@ -764,7 +855,31 @@ fn main() {
     // o worker chama app::awake() a cada mudança; aqui só espelha o estado nos widgets
     let mut shown = 0; // bytes do log já copiados pro painel
     let mut listed: Option<(PathBuf, Vec<(u32, f64)>)> = None; // títulos que estão na caixa
+    let st = shared.0.clone();
+    std::thread::spawn(move || {
+        if install_target().is_some() && let Some(v) = latest_version().filter(|v| newer(v, env!("CARGO_PKG_VERSION"))) {
+            st.lock().unwrap().update = Some(v);
+            app::awake();
+        }
+    });
     while app.wait() {
+        // pergunta só fora de uma conversão; se estiver convertendo, fica pra quando acabar
+        let pending = { let mut s = shared.0.lock().unwrap(); if s.running { None } else { s.update.take() } };
+        if let Some(v) = pending {
+            let msg = format!("Saiu a versão {v} do DVD para MP4 (você tem a {}).\nBaixar e atualizar agora?", env!("CARGO_PKG_VERSION"));
+            if dialog::choice2_default(&msg, "Agora não", "Atualizar", "") == Some(1) {
+                *shared.0.lock().unwrap() = State { msg: format!("Baixando a versão {v}… o app reabre sozinho."), running: true, ..Default::default() };
+                let st = shared.0.clone();
+                std::thread::spawn(move || {
+                    let (target, asset) = install_target().unwrap();
+                    let err = update(&target, &asset, &v).unwrap_err();
+                    let mut s = st.lock().unwrap();
+                    s.running = false;
+                    s.msg = err;
+                    app::awake();
+                });
+            }
+        }
         let s = shared.0.lock().unwrap();
         // só aceita a lista da fonte escolhida agora (uma leitura antiga pode chegar atrasada)
         let fresh = s.titles.clone().filter(|(p, _)| selected.borrow().as_ref() == Some(p));
@@ -897,6 +1012,25 @@ mod tests {
         assert_eq!(longest(&[]), 0);
         assert_eq!(clock(607.5), "10:07");
         assert_eq!(clock(5653.5), "1:34:13");
+    }
+
+    /// Baixa a release `VERSION` por cima de `TARGET` e abre: `TARGET=… VERSION=0.2.0 cargo test real_update -- --ignored`
+    #[test]
+    #[ignore]
+    fn real_update() {
+        assert!(latest_version().is_some_and(|v| newer(&v, "0.0.1")));
+        let (_, asset) = install_target().unwrap_or_default();
+        let asset = if asset.is_empty() { "dvd2mp4-linux-x86_64.AppImage".into() } else { asset };
+        let err = update(Path::new(&std::env::var("TARGET").unwrap()), &asset, &std::env::var("VERSION").unwrap());
+        panic!("{err:?}");
+    }
+
+    #[test]
+    fn versions() {
+        assert!(newer("0.3.0", "0.2.1"));
+        assert!(newer("0.10.0", "0.9.9"));
+        assert!(!newer("0.2.1", "0.2.1"));
+        assert!(!newer("0.2.0", "0.2.1"));
     }
 
     #[test]
