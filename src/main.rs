@@ -1,6 +1,6 @@
 // DVD → MP4 1440p 59,94fps. Toda a conversão é feita pelo ffmpeg (demuxer dvdvideo).
 #![windows_subsystem = "windows"]
-use fltk::{app, button::Button, menu::Choice, dialog, enums::{Align, CallbackTrigger, Color, Event, Font, FrameType}, frame::Frame, image::{PngImage, SharedImage}, misc::Progress, prelude::*, text::{TextBuffer, TextDisplay}, valuator::HorNiceSlider, window::Window};
+use fltk::{app, button::Button, menu::Choice, dialog, enums::{Align, CallbackTrigger, Color, ColorDepth, Event, Font, FrameType}, frame::Frame, image::{PngImage, SharedImage, SvgImage}, misc::Progress, prelude::*, text::{TextBuffer, TextDisplay}, valuator::HorNiceSlider, window::Window};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -791,6 +791,27 @@ fn wm_label(b: &mut Button) {
 
 const PREVIEW_H: u32 = 360;
 
+/// O ffmpeg incluso não lê SVG: rasteriza com o nanosvg do FLTK (1080 px de altura, fundo transparente) e grava um PNG.
+fn svg_to_png(svg: &Path, png: &Path) -> Option<()> {
+    let probe = SvgImage::load(svg).ok()?;
+    let h = 1080;
+    let w = (probe.w() as f64 * h as f64 / probe.h().max(1) as f64).round().max(1.0) as i32;
+    let mut img = probe.copy_sized(w, h);
+    img.normalize();
+    let rgb = img.to_rgb().ok()?;
+    if rgb.depth() != ColorDepth::Rgba8 {
+        return None;
+    }
+    let mut child = tool("ffmpeg")
+        .args(["-v", "error", "-nostdin", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", &format!("{w}x{h}"), "-i", "-", "-frames:v", "1"])
+        .arg(png)
+        .stdin(Stdio::piped())
+        .spawn()
+        .ok()?;
+    std::io::Write::write_all(&mut child.stdin.take()?, &rgb.to_rgb_data()).ok()?;
+    child.wait().ok()?.success().then_some(())
+}
+
 /// Quadro do DVD (ou um fundo cinza, sem DVD) na altura do preview, em PNG.
 fn preview_base(src: &Option<(PathBuf, u32, f64)>) -> Option<Vec<u8>> {
     let vf = format!("bwdif=deint=interlaced,scale='trunc({PREVIEW_H}*dar/2)*2':{PREVIEW_H},setsar=1");
@@ -888,12 +909,24 @@ fn watermark_window(src: Option<(PathBuf, u32, f64)>, mainbtn: Button) {
     let mut rd = redraw.clone();
     pickb.set_callback(move |_| {
         let mut c = dialog::NativeFileChooser::new(dialog::NativeFileChooserType::BrowseFile);
-        c.set_filter("Imagem\t*.{png,PNG,jpg,JPG,jpeg,JPEG,webp,WEBP,bmp,BMP}");
+        c.set_filter("Imagem\t*.{png,PNG,svg,SVG,jpg,JPG,jpeg,JPEG,webp,WEBP,bmp,BMP}");
         c.show();
-        if !c.filename().as_os_str().is_empty() {
-            WM.lock().unwrap().path = Some(c.filename());
-            rd();
+        let mut file = c.filename();
+        if file.as_os_str().is_empty() {
+            return;
         }
+        if file.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg")) {
+            // vira um PNG guardado junto da configuração; editar o SVG depois pede escolher de novo
+            let Some(png) = config_path().map(|c| c.with_file_name("dvd2mp4-logo.png")) else { return };
+            png.parent().map(std::fs::create_dir_all);
+            if svg_to_png(&file, &png).is_none() {
+                dialog::alert_default("Não consegui ler esse SVG. Tente exportar como PNG.");
+                return;
+            }
+            file = png;
+        }
+        WM.lock().unwrap().path = Some(file);
+        rd();
     });
     let mut rd = redraw.clone();
     clear.set_callback(move |_| {
@@ -1387,6 +1420,17 @@ mod tests {
         let png = preview_render(&out, &wm).unwrap();
         println!("preview com logo: {:?}", started.elapsed());
         std::fs::write(&out, png).unwrap();
+    }
+
+    #[test]
+    fn svg_logo() {
+        let out = std::env::var("SVG_OUT").map_or(std::env::temp_dir().join("dvd2mp4-teste-logo.png"), PathBuf::from);
+        svg_to_png(Path::new("ci/dvd2mp4.svg"), &out).unwrap();
+        let info = Command::new("ffprobe").args(["-v", "error", "-show_entries", "stream=width,height,pix_fmt", "-of", "csv=p=0"]).arg(&out).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&info.stdout).trim(), "1080,1080,rgba"); // transparente
+        if std::env::var("SVG_OUT").is_err() {
+            std::fs::remove_file(out).ok();
+        }
     }
 
     #[test]
