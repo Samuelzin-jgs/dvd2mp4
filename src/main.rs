@@ -24,6 +24,8 @@ fn scale(h: u32) -> String {
 }
 
 const BWDIF: &str = "bwdif=mode=send_field:deint=all";
+/// Caixinha "Deblocking": suaviza os quadradinhos do MPEG-2 de DVD com pouco bitrate.
+static DEBLOCK: AtomicBool = AtomicBool::new(false);
 
 /// Desentrelaçamento entrelaçado na placa de vídeo. CUDA só com o NVENC: os quadros vão da placa direto
 /// pro encoder. Vulkan serve pra qualquer placa e devolve os quadros pra CPU antes do encoder.
@@ -702,7 +704,10 @@ fn convert(input: &Path, title: u32, duration: f64, out: &Path, label: &str, job
     // entrelaçado: tenta desentrelaçar na placa de vídeo; filme/progressivo e plano B ficam na CPU
     let wm = WM.lock().unwrap().clone();
     let logo = wm.path.clone().filter(|p| wm.on && p.is_file());
-    let gpu = if deint == BWDIF {
+    let deblock = DEBLOCK.load(Ordering::SeqCst);
+    // deblock depois do desentrelaçamento (no quadro entrelaçado misturaria os campos) e antes da escala:
+    // as cadeias da placa fazem as duas coisas juntas, então com deblock fica tudo na CPU
+    let gpu = if deint == BWDIF && !deblock {
         gpu_deint(enc, height, tail)
             .into_iter()
             // com logo, CUDA não: baixar os quadros pro overlay faz o NVENC recusar, e o overlay_cuda sai com 736 linhas e faixa verde
@@ -718,7 +723,7 @@ fn convert(input: &Path, title: u32, duration: f64, out: &Path, label: &str, job
             }
             (n, dpre, f)
         }
-        None => ("CPU", &[][..], format!("{deint},{}{tail}", scale(height))),
+        None => ("CPU", &[][..], format!("{deint},{}{}{tail}", if deblock { "deblock," } else { "" }, scale(height))),
     };
     // o logo entra depois do desentrelaçamento/escala e antes do fim que o encoder pede (VAAPI: hwupload)
     let video = match &logo {
@@ -729,7 +734,7 @@ fn convert(input: &Path, title: u32, duration: f64, out: &Path, label: &str, job
         }
         None => vec!["-map".into(), "0:v:0".into(), "-vf".into(), filter.clone()],
     };
-    log(state, &format!("Desentrelaçamento/escala: {dname}"));
+    log(state, &format!("Desentrelaçamento/escala: {dname}{}", if deblock { " + deblocking" } else { "" }));
     let kind = format!("{kind}, {} {enc}, {height}p", CODECS[codec]);
     set(state, format!("Convertendo {label} ({kind})…"), job.done / job.total);
 
@@ -822,8 +827,8 @@ fn settings_text() -> String {
     let wm = WM.lock().unwrap().clone();
     let logo = wm.path.as_ref().map(|d| d.display().to_string()).unwrap_or_default();
     format!(
-        "{}\n{}\n{}\n{}\n{dest}\n{logo}\n{}\n{}\n{}\n{}\n{}\n",
-        i(&CODEC), i(&RES), i(&FMT), ENC_CHOICE.lock().unwrap(), wm.size, wm.opacity, wm.x, wm.y, u8::from(wm.on)
+        "{}\n{}\n{}\n{}\n{dest}\n{logo}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+        i(&CODEC), i(&RES), i(&FMT), ENC_CHOICE.lock().unwrap(), wm.size, wm.opacity, wm.x, wm.y, u8::from(wm.on), u8::from(DEBLOCK.load(Ordering::SeqCst))
     )
 }
 
@@ -850,6 +855,7 @@ fn apply_settings(text: &str) {
     }
     // configuração sem essa linha (v0.3.0 antiga): ligada se tinha imagem
     wm.on = wm.path.is_some() && l.next().is_none_or(|v| v == "1");
+    DEBLOCK.store(l.next() == Some("1"), Ordering::SeqCst);
 }
 
 fn save_settings() {
@@ -1195,7 +1201,15 @@ fn main() {
         RES.store(c.value().max(0) as usize, Ordering::SeqCst);
         save_settings();
     });
-    let mut wmbtn = Button::new(20, 326, 480, 30, "");
+    let mut wmbtn = Button::new(20, 326, 340, 30, "");
+    let mut deblock = CheckButton::new(372, 326, 128, 30, " Deblocking");
+    deblock.set_label_size(15);
+    deblock.set_checked(DEBLOCK.load(Ordering::SeqCst));
+    deblock.set_tooltip("Suaviza os quadradinhos de DVD com pouco bitrate (fica mais lento: usa a CPU)");
+    deblock.set_callback(|c| {
+        DEBLOCK.store(c.is_checked(), Ordering::SeqCst);
+        save_settings();
+    });
     let mut bar = Progress::new(20, 370, 480, 22, "");
     bar.set_maximum(1.0);
     bar.set_frame(FrameType::RFlatBox);
@@ -1468,6 +1482,7 @@ mod tests {
         *ENC_CHOICE.lock().unwrap() = std::env::var("ENC").map_or("Automático", |e| e.leak());
         FMT.store(std::env::var("FMT").map_or(0, |c| c.parse().unwrap()), Ordering::SeqCst);
         RES.store(std::env::var("RES").map_or(2, |c| c.parse().unwrap()), Ordering::SeqCst);
+        DEBLOCK.store(std::env::var("DEBLOCK").is_ok(), Ordering::SeqCst);
         let dvd = std::env::var("DVD").unwrap();
         let t = list_titles(Path::new(&dvd));
         if let Ok(logo) = std::env::var("LOGO") {
@@ -1507,13 +1522,13 @@ mod tests {
     fn settings_roundtrip() {
         let tmp = std::env::temp_dir().display().to_string();
         let logo = std::env::current_exe().unwrap().display().to_string(); // qualquer arquivo que exista
-        apply_settings(&format!("1\n0\n2\nCPU\n{tmp}\n{logo}\n0.2\n0.5\n0\n1\n0\n"));
-        assert_eq!(settings_text(), format!("1\n0\n2\nCPU\n{tmp}\n{logo}\n0.2\n0.5\n0\n1\n0\n")); // desligada, imagem guardada
+        apply_settings(&format!("1\n0\n2\nCPU\n{tmp}\n{logo}\n0.2\n0.5\n0\n1\n0\n1\n"));
+        assert_eq!(settings_text(), format!("1\n0\n2\nCPU\n{tmp}\n{logo}\n0.2\n0.5\n0\n1\n0\n1\n")); // desligada, imagem guardada, deblock ligado
         apply_settings(&format!("1\n0\n2\nCPU\n{tmp}\n{logo}\n0.2\n0.5\n0\n1\n")); // config antiga sem a linha: liga
         assert!(WM.lock().unwrap().on);
         // inválidos mantêm o padrão
         apply_settings("9\nlixo\n1\nPlacaInexistente\n/pasta/que/nao/existe\n/logo/sumiu.png\n7\n0\n-1\nx\n");
-        assert_eq!(settings_text(), "1\n0\n1\nCPU\n\n\n0.2\n0.5\n0\n1\n0\n");
+        assert_eq!(settings_text(), "1\n0\n1\nCPU\n\n\n0.2\n0.5\n0\n1\n0\n0\n");
         apply_settings("0\n2\n0\nAutomático\n");
     }
 
