@@ -1,6 +1,6 @@
 DVD para MP4 — converte DVD (ISO, pasta VIDEO_TS ou disco) em vídeo 59,94 fps
 
-1. Windows: é só abrir o .exe (o ffmpeg vai dentro dele). Mac: extraia o zip e arraste o DVD para MP4.app para Aplicativos.
+1. Windows: é só abrir o .exe (o ffmpeg vai dentro dele). Mac: abra o .dmg e arraste o DVD para MP4 para a pasta Aplicativos.
 2. Abra o dvd2mp4.
 3. Arraste uma ISO ou a pasta do DVD para a janela (ou clique em Abrir ISO / Abrir pasta).
    Para um disco no leitor: Abrir pasta e escolha o drive do DVD.
@@ -19,7 +19,7 @@ O tipo de gravação (entrelaçada, telecinada ou progressiva) é detectado sozi
 
 macOS: na primeira vez, clique com o botão direito no app > Abrir > Abrir.
 Se o Mac só mostrar "Mover para o Lixo", vá em Ajustes do Sistema > Privacidade e Segurança
-> "Abrir Mesmo Assim", ou rode no Terminal:  xattr -dr com.apple.quarantine /Applications/dvd2mp4.app
+> "Abrir Mesmo Assim", ou rode no Terminal:  xattr -dr com.apple.quarantine "/Applications/DVD para MP4.app"
 
 DVDs com proteção (CSS) precisam de libdvdcss; sem ela a conversão falha.
 O ffmpeg incluso é GPL: https://ffmpeg.org (código-fonte em https://github.com/FFmpeg/FFmpeg).

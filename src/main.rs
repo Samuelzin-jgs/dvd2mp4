@@ -303,7 +303,7 @@ fn install_target() -> Option<(PathBuf, String)> {
     } else {
         let exe = std::env::current_exe().ok()?; // X.app/Contents/MacOS/dvd2mp4
         let app = exe.ancestors().nth(3).filter(|a| a.extension().is_some_and(|e| e == "app"))?;
-        Some((app.to_path_buf(), format!("dvd2mp4-macos-{arch}.zip")))
+        Some((app.to_path_buf(), format!("dvd2mp4-macos-{arch}.dmg")))
     }
 }
 
@@ -330,22 +330,28 @@ fn update(target: &Path, asset: &str, version: &str) -> Result<(), String> {
     }
     let fail = |e: std::io::Error| format!("Não consegui instalar a atualização em {}:\n{e}", target.display());
     if cfg!(target_os = "macos") {
-        let dir = target.with_extension("update");
-        std::fs::remove_dir_all(&dir).ok();
-        let unzipped = Command::new("ditto").args(["-x", "-k"]).arg(&tmp).arg(&dir).status().is_ok_and(|s| s.success());
+        // monta o .dmg sem abrir janela, copia o .app de dentro pra perto do instalado e troca
+        let (mnt, new) = (target.with_extension("mnt"), target.with_extension("new"));
+        std::fs::remove_dir_all(&new).ok();
+        let attached = Command::new("hdiutil").args(["attach", "-nobrowse", "-readonly", "-noautoopen", "-mountpoint"]).arg(&mnt).arg(&tmp).status().is_ok_and(|s| s.success());
+        let src = attached.then(|| std::fs::read_dir(&mnt).ok()?.flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|e| e == "app"))).flatten();
+        let copied = src.is_some_and(|a| Command::new("ditto").arg(a).arg(&new).status().is_ok_and(|s| s.success()));
+        if attached {
+            Command::new("hdiutil").args(["detach", "-quiet"]).arg(&mnt).status().ok();
+        }
         std::fs::remove_file(&tmp).ok();
-        if !unzipped {
+        if !copied {
+            std::fs::remove_dir_all(&new).ok();
             return Err("A atualização baixada veio corrompida.".into());
         }
         let old = target.with_extension("old");
         std::fs::remove_dir_all(&old).ok();
         std::fs::rename(target, &old).map_err(fail)?;
-        if let Err(e) = std::fs::rename(dir.join("dvd2mp4.app"), target) {
+        if let Err(e) = std::fs::rename(&new, target) {
             std::fs::rename(&old, target).ok(); // devolve o app antigo
             return Err(fail(e));
         }
         std::fs::remove_dir_all(&old).ok();
-        std::fs::remove_dir_all(&dir).ok();
         Command::new("open").arg("-n").arg(target).spawn().map_err(fail)?;
     } else {
         #[cfg(unix)]

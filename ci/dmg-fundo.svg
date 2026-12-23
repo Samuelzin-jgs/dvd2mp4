@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="660" height="400" viewBox="0 0 660 400">
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f7f7f9"/>
+      <stop offset="1" stop-color="#e4e4ea"/>
+    </linearGradient>
+  </defs>
+  <rect width="660" height="400" fill="url(#g)"/>
+  <text x="330" y="62" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="24" font-weight="bold" fill="#2b2b2e">DVD para MP4</text>
+  <!-- seta entre o app (x=165) e Aplicativos (x=495); ícones centrados em y=190 -->
+  <path d="M262 190 H380" stroke="#8a8a93" stroke-width="8" stroke-linecap="round" fill="none"/>
+  <path d="M372 166 L404 190 L372 214 Z" fill="#8a8a93"/>
+  <text x="330" y="330" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="16" fill="#55555c">Arraste o app para a pasta Aplicativos</text>
+</svg>

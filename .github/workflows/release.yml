@@ -78,27 +78,42 @@ jobs:
           else
             # .app: executável solto no Finder abre num Terminal; dentro do bundle abre só a janela.
             # O ffmpeg fica em Contents/MacOS, ao lado do app, onde o tool() procura.
-            app=pkg/dvd2mp4.app/Contents && mkdir -p $app/MacOS
-            mv pkg/dvd2mp4 pkg/ffmpeg $app/MacOS/
+            out=dvd2mp4-${{ matrix.name }}.dmg
+            bundle="dmg/DVD para MP4.app" && app="$bundle/Contents"
+            mkdir -p "$app/MacOS" "$app/Resources"
+            mv pkg/dvd2mp4 pkg/ffmpeg "$app/MacOS/"
+            brew install librsvg
+            # ícone .icns a partir do SVG do projeto
+            mkdir icon.iconset
+            for s in 16 32 128 256 512; do
+              rsvg-convert -w $s -h $s ci/dvd2mp4.svg -o icon.iconset/icon_${s}x${s}.png
+              rsvg-convert -w $((s*2)) -h $((s*2)) ci/dvd2mp4.svg -o icon.iconset/icon_${s}x${s}@2x.png
+            done
+            iconutil -c icns icon.iconset -o "$app/Resources/dvd2mp4.icns"
             v=${GITHUB_REF_NAME#v}
-            cat > $app/Info.plist <<PLIST
+            cat > "$app/Info.plist" <<PLIST
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0"><dict>
             <key>CFBundleExecutable</key><string>dvd2mp4</string>
             <key>CFBundleIdentifier</key><string>io.github.samuelzin-jgs.dvd2mp4</string>
             <key>CFBundleName</key><string>DVD para MP4</string>
+            <key>CFBundleDisplayName</key><string>DVD para MP4</string>
+            <key>CFBundleIconFile</key><string>dvd2mp4</string>
             <key>CFBundlePackageType</key><string>APPL</string>
             <key>CFBundleShortVersionString</key><string>$v</string>
             <key>LSMinimumSystemVersion</key><string>11.0</string>
             <key>NSHighResolutionCapable</key><true/>
           </dict></plist>
           PLIST
-            plutil -lint $app/Info.plist
+            plutil -lint "$app/Info.plist"
             # assinatura ad-hoc: sem ela o Mac ARM diz que o app "está danificado"
-            codesign --force --deep -s - pkg/dvd2mp4.app && codesign -v pkg/dvd2mp4.app
-            (cd pkg && ditto -c -k --keepParent dvd2mp4.app ../$out)
-            (cd pkg && zip -q ../$out LEIA-ME.txt)
+            codesign --force --deep -s - "$bundle" && codesign -v "$bundle"
+            # .dmg com fundo, seta e atalho pra Aplicativos
+            rsvg-convert ci/dmg-fundo.svg -o fundo.png
+            python3 -m venv venv && venv/bin/pip install -q dmgbuild
+            venv/bin/dmgbuild -s ci/dmg.py -D app="$bundle" -D bg=fundo.png "DVD para MP4" $out
+            hdiutil verify $out
           fi
           echo "OUT=$out" >> $GITHUB_ENV
       - uses: actions/upload-artifact@v4
