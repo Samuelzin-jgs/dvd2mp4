@@ -114,7 +114,7 @@ pub struct Plan {
     bars: u32,
     crop: f64,
     pub nnedi: bool,
-    fix: bool,
+    pub fix: bool,
     deblock: bool,
     preset: &'static str,
 }
@@ -167,6 +167,22 @@ pub struct Probe {
     pub backend: String,
     args: Vec<String>,
     pub report: String,
+}
+
+/// Visto em alguns Macs Intel: o motor cai montando a correção de erros. Sem ela nunca caiu.
+pub const CRASH: &str = "O motor caiu";
+pub const NO_FIX: &str = "Aviso: o motor caiu com a correção de erros do DVD ligada; refazendo sem ela.";
+
+/// Morto por sinal (falha de memória), não um erro que o motor relatou.
+pub fn crashed(status: std::process::ExitStatus) -> bool {
+    !status.success() && status.code().is_none()
+}
+
+impl Probe {
+    pub fn without_fix(&mut self) {
+        self.args.push("corrigir=0".into()); // o último valor é o que vale
+        self.report += ", refeito sem a correção de erros";
+    }
 }
 
 /// Um trecho da fonte em segundos; `len` None = até o fim.
@@ -272,6 +288,12 @@ impl Plan {
             return Err("Cancelado.".into());
         }
         let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        if crashed(out.status) && self.fix {
+            log(NO_FIX);
+            let mut p = Plan { fix: false, ..self.clone() }.probe(input, title, duration, cancel, log)?;
+            p.without_fix();
+            return Ok(p);
+        }
         if !out.status.success() {
             return Err(format!("O motor falhou na amostra:\n{}", err.lines().last().unwrap_or("")));
         }

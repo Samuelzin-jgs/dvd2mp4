@@ -903,6 +903,11 @@ fn convert(input: &Path, title: u32, whole: f64, kind: Kind, span: Span, duratio
                 probe.report += ", falhou no meio: refeito na CPU";
                 r = run(&probe);
             }
+            if r.as_ref().is_err_and(|e| e.starts_with(motor::CRASH)) && p.fix {
+                log(state, motor::NO_FIX);
+                probe.without_fix();
+                r = run(&probe);
+            }
             let factor = if p.nnedi { format!(" | NNEDI {}x{} → {}x{} ({:.2}x)", info.w, info.h, p.out.0, p.out.1, p.out.1 as f64 / info.h as f64) } else { String::new() };
             (r, format!("{} | {}{factor}", p.summary(), probe.report))
         }
@@ -959,15 +964,18 @@ fn run_chain(cmds: Vec<Command>, duration: f64, title: &str, job: &Job, state: &
             said.extend(r.join().unwrap_or_default());
         }
     });
-    let mut ok = true;
-    for c in &mut chain.0 {
-        ok &= c.wait().map_err(|e| e.to_string())?.success();
+    let (mut ok, mut crashed) = (true, false);
+    let last = chain.0.len() - 1;
+    for (i, c) in chain.0.iter_mut().enumerate() {
+        let status = c.wait().map_err(|e| e.to_string())?;
+        ok &= status.success();
+        crashed |= i > 0 && i < last && motor::crashed(status); // no meio fica o motor
     }
     if cancel.load(Ordering::SeqCst) {
         return Err("Cancelado.".into());
     }
     if !ok {
-        return Err(format!("Falhou:\n{}", said[said.len().saturating_sub(3)..].join("\n")));
+        return Err(format!("{}:\n{}", if crashed { motor::CRASH } else { "Falhou" }, said[said.len().saturating_sub(3)..].join("\n")));
     }
     Ok(())
 }

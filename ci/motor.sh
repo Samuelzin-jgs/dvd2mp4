@@ -26,6 +26,9 @@ rm -rf "$lib"/{test,idlelib,tkinter,turtledemo,ensurepip,lib2to3,pydoc_data} "$l
   "$out"/python/{include,share,tcl,libs,Scripts} "$tk"/{tcl*,tk*,itcl*,thread*,pkgconfig,libtcl*,libtk*} "$out"/python/DLLs/{tcl*,tk*,_tkinter*}
 find "$out" -name __pycache__ -type d -prune -exec rm -rf {} +
 cp motor/*.py "$out/" && cp motor/LICENSE "$out/LICENSE-QTGMC.txt"
+# o pacote de Mac traz .so, e lá o VapourSynth só carrega .dylib: Very Slow e Placebo ficavam sem o redutor de ruído
+so=$lib/site-packages/vapoursynth/plugins/libdfttest2_cpu.so
+case $name in macos-*) if [ -f "$so" ]; then mv "$so" "${so%.so}.dylib"; fi ;; esac
 # extrair link simbólico no Windows pede administrador
 case $name in windows-*) find "$out" -type l -delete ;; esac
 du -sh "$out"
