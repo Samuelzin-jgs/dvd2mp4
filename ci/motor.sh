@@ -17,11 +17,13 @@ rm -rf "$out" && mkdir -p "$out"
 uv python install -q --no-bin --install-dir "$2/py" "cpython-3.13.9-$py"
 mv "$2/py/cpython-3.13.9-$py" "$out/python"
 rm -rf "$2/py"
-if [ -d "$out/python/Lib" ]; then lib=$out/python/Lib; else lib=$out/python/lib/python3.13; fi
+# pelo nome e não por "existe Lib?": Windows e Mac não diferenciam lib de Lib
+lib=$out/python/lib/python3.13 tk=$out/python/lib
+case $name in windows-*) lib=$out/python/Lib tk=$out/python/tcl ;; esac
 uv pip install -q --no-deps --require-hashes --only-binary :all: --python-version 3.13 --python-platform "$plat" --target "$lib/site-packages" -r ci/motor.txt
 # o que o motor não usa
 rm -rf "$lib"/{test,idlelib,tkinter,turtledemo,ensurepip,lib2to3,pydoc_data} "$lib"/config-3.13-* "$lib"/site-packages/{pip,pip-*,bin} \
-  "$out"/python/{include,share,tcl,libs,Scripts} "$out"/python/lib/{tcl*,tk*,itcl*,thread*,pkgconfig,libtcl*,libtk*} "$out"/python/DLLs/{tcl*,tk*,_tkinter*}
+  "$out"/python/{include,share,tcl,libs,Scripts} "$tk"/{tcl*,tk*,itcl*,thread*,pkgconfig,libtcl*,libtk*} "$out"/python/DLLs/{tcl*,tk*,_tkinter*}
 find "$out" -name __pycache__ -type d -prune -exec rm -rf {} +
 cp motor/*.py "$out/" && cp motor/LICENSE "$out/LICENSE-QTGMC.txt"
 # extrair link simbólico no Windows pede administrador
