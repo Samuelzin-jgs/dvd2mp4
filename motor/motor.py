@@ -6,11 +6,14 @@ Uso: python motor.py modo chave=valor...   modos: info, probe (mede a amostra e 
 import ctypes
 import json
 import os
+import re
 import sys
 import threading
 import time
 
 import vapoursynth as vs
+
+import helpers
 
 core = vs.core
 PRESETS = ["Draft", "Ultra Fast", "Super Fast", "Very Fast", "Faster", "Fast", "Medium", "Slow", "Slower", "Very Slow", "Placebo"]
@@ -22,6 +25,19 @@ TOOLS = {
     "gpu": {"mv": "mvutensils", "expr": "cranexpr", "nnedi3": "nnedi3vk", "dfttest": "vsfeel" if hasattr(core, "vsfeel") else CPU_DFT},
 }
 VRAM_MIN = 1 << 30  # QTGMC + NNEDI até 4K usam menos que isso
+
+
+def expr(clips, expr, *args, **kw):  # mesmos nomes do plugin: o QTGMC chama com expr=
+    """cranexpr sem a tabela que ele monta pra até duas imagens de 8 bits: a versão 0.14 lê 4 bytes além do fim dela, e
+    isso derrubava o motor em alguns Macs. `x[0,0]` é o mesmo que `x`, mas desliga a tabela."""
+    if isinstance(clips, vs.VideoNode) or len(clips) < 2:  # a tabela de uma imagem só (256 bytes) não alcança o fim de uma página
+        return core.cranexpr.Expr(clips, expr, *args, **kw)
+    fix = lambda t: re.sub(r"(?<![\w.])([a-z])(?![\w.\[!@])", r"\1[0,0]", t, count=1)
+    return core.cranexpr.Expr(clips, fix(expr) if isinstance(expr, str) else [fix(t) for t in expr], *args, **kw)
+
+
+# as expressões do QTGMC também passam por aqui
+helpers.get_expr = lambda tools=None: expr
 
 
 def log(msg):
@@ -106,8 +122,8 @@ def seam(y, grid):
     m = blow(grid, y)
     out = []
     for side in ("<", ">"):
-        edge = core.cranexpr.Expr(m, f"x x[0,1] {side} 1 0 ?", vs.GRAYS)
-        out += [core.std.PlaneStats(core.cranexpr.Expr([y, edge], "x x[0,1] - abs y *", vs.GRAYS)), core.std.PlaneStats(edge)]
+        edge = expr(m, f"x x[0,1] {side} 1 0 ?", vs.GRAYS)
+        out += [core.std.PlaneStats(expr([y, edge], "x x[0,1] - abs y *", vs.GRAYS)), core.std.PlaneStats(edge)]
     return out
 
 
@@ -131,7 +147,7 @@ def correct(clip, tff, fixes):
         y = core.std.ShufflePlanes(s, 0, vs.GRAY)
         p, n = y[0] + y[:-1], y[1:] + y[-1]
         # ponto fora do intervalo dos vizinhos, onde os vizinhos concordam entre si
-        out = core.cranexpr.Expr([y, p, n], "x y z max - y z min x - max 18 y z - abs 2 * + > 255 0 ?")
+        out = expr([y, p, n], "x y z max - y z min x - max 18 y z - abs 2 * + > 255 0 ?")
         grid = per_block(out, bh)
         bad = core.std.Binarize(grid, 90)
         for step in ("Minimum", "Minimum", "Maximum", "Maximum"):  # só faixas de 5 macroblocos ou mais, como as do MPEG-2
@@ -144,8 +160,8 @@ def correct(clip, tff, fixes):
         whole = middle(s)
         y, mc = core.std.ShufflePlanes(s, 0, vs.GRAY), core.std.ShufflePlanes(whole, 0, vs.GRAY)
         # o movimento explica o bloco? então não é defeito
-        differs = per_block(core.cranexpr.Expr([y, mc], "x y - abs 18 > 255 0 ?"), bh)
-        tight = core.cranexpr.Expr([masks[k], differs], "x y 90 > 255 0 ? min")
+        differs = per_block(expr([y, mc], "x y - abs 18 > 255 0 ?"), bh)
+        tight = expr([masks[k], differs], "x y 90 > 255 0 ? min")
         mask = tight.std.Maximum()
         big = blow(mask, y)
         small = core.resize.Point(big, y.width // 2, y.height // 2)
@@ -201,15 +217,15 @@ def average(clip, prop="PlaneStatsAverage"):
 def blockiness(clip, tff):
     """Degrau nas bordas de 8 em 8 pontos dividido pelo dos outros lugares: 1 = sem quadradinhos."""
     y = core.std.ShufflePlanes(clip, 0, vs.GRAY)
-    diff = core.cranexpr.Expr(y, "x x[-1,0] - abs 24 min 8 *")
-    grid = average(core.cranexpr.Expr(diff, "X 8 % 0 = x 0 ?")) * 8
-    return grid / max(average(core.cranexpr.Expr(diff, "X 8 % 0 = 0 x ?")) * 8 / 7, 1e-4)
+    diff = expr(y, "x x[-1,0] - abs 24 min 8 *")
+    grid = average(expr(diff, "X 8 % 0 = x 0 ?")) * 8
+    return grid / max(average(expr(diff, "X 8 % 0 = 0 x ?")) * 8 / 7, 1e-4)
 
 
 def chroma_delay(clip):
     """Quanto a cor está à direita do brilho, em pontos de brilho: onde as bordas de um e do outro mais coincidem."""
     luma = core.resize.Bilinear(core.std.ShufflePlanes(clip, 0, vs.GRAY), clip.width // 2, clip.height // 2)
-    edge = lambda c: core.cranexpr.Expr(c, "x[1,0] x[-1,0] - abs 4 - 0 max", vs.GRAYS)
+    edge = lambda c: expr(c, "x[1,0] x[-1,0] - abs 4 - 0 max", vs.GRAYS)
     u, v = (edge(core.std.ShufflePlanes(clip, p, vs.GRAY)) for p in (1, 2))
     y, uv = edge(luma), core.std.Expr([u, v], "x y +")
     pad = 6

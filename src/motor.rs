@@ -169,7 +169,7 @@ pub struct Probe {
     pub report: String,
 }
 
-/// Visto em alguns Macs Intel: o motor cai montando a correção de erros. Sem ela nunca caiu.
+/// Rede de segurança: um defeito do cranexpr (contornado em motor.py) derrubava o motor em alguns Macs, quase sempre na correção.
 pub const CRASH: &str = "O motor caiu";
 pub const NO_FIX: &str = "Aviso: o motor caiu com a correção de erros do DVD ligada; refazendo sem ela.";
 
