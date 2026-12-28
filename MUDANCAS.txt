@@ -1,0 +1,9 @@
+v0.5.0
+- QTGMC: novo modo de desentrelaçar, com 11 presets (de Draft a Placebo). O BWDIF de sempre continua sendo o padrão.
+- Upscale NNEDI até a resolução escolhida, com opção de quadro 16:9 (barras ou corte), sem esticar.
+- QTGMC e NNEDI vêm dentro do app e usam a placa de vídeo quando ela dá o mesmo resultado da CPU.
+- Correção automática de erros de DVD: blocos corrompidos, quadros repetidos, campos trocados, cor deslocada e quadradinhos.
+- Preview e cortes: veja o original ou o resultado e marque os trechos que vão para o vídeo final.
+- Cores e ícone novos.
+- Corrigido: a opção Deblocking não ficava salva sem uma marca d'água escolhida.
+- Corrigido: DVD de filme (telecinado) saía com o vídeo acelerado, com metade da duração.

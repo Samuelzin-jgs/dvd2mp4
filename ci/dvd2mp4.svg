@@ -1,7 +1,11 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
-  <rect width="256" height="256" rx="48" fill="#1b1b1b"/>
-  <circle cx="128" cy="128" r="92" fill="#3c3c3c"/>
-  <circle cx="128" cy="128" r="92" fill="none" stroke="#005c80" stroke-width="10"/>
-  <circle cx="128" cy="128" r="26" fill="#1b1b1b"/>
-  <path d="M108 96 L164 128 L108 160 Z" fill="#ffffff"/>
+  <!-- Um DVD entrelaçado (linhas) que vira imagem inteira, com o play no miolo. -->
+  <defs>
+    <linearGradient id="g" gradientUnits="userSpaceOnUse" x1="60" y1="40" x2="200" y2="215"><stop offset="0" stop-color="#ffb866"/><stop offset="1" stop-color="#e2711d"/></linearGradient>
+    <clipPath id="disc"><circle cx="128" cy="128" r="94"/></clipPath>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="54" fill="#1f1f1f"/>
+  <path clip-path="url(#disc)" fill="url(#g)" d="M128 30h98v196h-98zM30 34h99v11h-99zM30 56h99v11h-99zM30 78h99v11h-99zM30 100h99v11h-99zM30 122h99v11h-99zM30 144h99v11h-99zM30 166h99v11h-99zM30 188h99v11h-99zM30 210h99v11h-99z"/>
+  <circle cx="128" cy="128" r="46" fill="#1f1f1f"/>
+  <path fill="url(#g)" stroke="url(#g)" stroke-width="8" stroke-linejoin="round" d="M116 106L152 128L116 150Z"/>
 </svg>

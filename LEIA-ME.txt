@@ -14,6 +14,17 @@ Opções (ficam salvas para a próxima vez):
   Salvar em  pasta onde o vídeo é gravado
   Encoder    Automático usa a placa de vídeo (NVIDIA, Intel, AMD ou Apple) e,
              se não houver, a CPU. Dá para forçar um específico.
+
+Coluna da direita:
+  BWDIF             desentrelaçador rápido (padrão)
+  QTGMC             bem mais limpo e mais lento, com 11 presets (Draft é o mais rápido, Placebo o mais lento)
+  Processar na      Automático mede a placa de vídeo e a CPU numa amostra e usa a mais rápida;
+                    a placa só entra se der o mesmo resultado da CPU
+  Corrigir erros    refaz blocos corrompidos, quadros repetidos e campos trocados (com QTGMC ou NNEDI)
+  Upscale NNEDI     amplia até a resolução escolhida com contornos mais lisos; Quadro põe barras ou corta para 16:9
+  Preview e cortes  mostra o original ou o resultado e marca os trechos que vão para o vídeo final
+QTGMC e NNEDI vêm dentro do app. No Mac eles precisam do macOS 15 ou mais novo; o BWDIF funciona a partir do 11.
+
 O tipo de gravação (entrelaçada, telecinada ou progressiva) é detectado sozinho.
 "Ver log" mostra o que está acontecendo em tempo real.
 
@@ -23,3 +34,6 @@ Se o Mac só mostrar "Mover para o Lixo", vá em Ajustes do Sistema > Privacidad
 
 DVDs com proteção (CSS) precisam de libdvdcss; sem ela a conversão falha.
 O ffmpeg incluso é GPL: https://ffmpeg.org (código-fonte em https://github.com/FFmpeg/FFmpeg).
+O motor do QTGMC/NNEDI usa Python (PSF), VapourSynth (LGPL) e plugins GPL, LGPL, MIT e Apache, baixados sem alteração
+de https://pypi.org (lista e versões em ci/motor.txt no repositório; as licenças vão junto, em site-packages/*.dist-info).
+Os scripts qtgmc.py, helpers.py e misc.py são do Hybrid, de Selur (MIT, em LICENSE-QTGMC.txt).

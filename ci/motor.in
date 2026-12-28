@@ -1,0 +1,15 @@
+# Motor do QTGMC/NNEDI: VapourSynth e plugins, todos com versão e hash fixos em motor.txt.
+# Para atualizar: uv pip compile --no-deps --universal --generate-hashes -p 3.13 ci/motor.in -o ci/motor.txt
+vapoursynth==83
+vapoursynth-mvutensils==11
+vapoursynth-znedi3==3.3
+vapoursynth-nnedi3vk==1.0
+vapoursynth-zsmooth==0.20.1
+vapoursynth-cranexpr==0.14.0
+vapoursynth-deblock==10.0
+vapoursynth-bwdif==5.1
+# redução de ruído do Very Slow e do Placebo: dfttest na placa (vsfeel) e na CPU x86; bm3d na CPU ARM
+vapoursynth-feel==2.1.0 ; sys_platform != "darwin" or platform_machine == "arm64"
+dfttest2==11.1.1 ; platform_machine != "arm64" and platform_machine != "aarch64"
+vapoursynth-dfttest2-cpu==11.2.0 ; platform_machine != "arm64" and platform_machine != "aarch64"
+vapoursynth-bm3d==12.0 ; platform_machine == "arm64" or platform_machine == "aarch64"

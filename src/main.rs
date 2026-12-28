@@ -8,6 +8,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::{cell::RefCell, rc::Rc};
 
+mod motor;
+mod preview;
+mod theme;
+use motor::{Chain, Span};
+
 const DRIVE: &str = "/dev/sr0";
 const FORMATS: [&str; 3] = ["MP4", "MKV", "MOV"];
 /// Formato (contêiner) escolhido na janela (índice em FORMATS).
@@ -436,27 +441,38 @@ fn num_after(text: &str, key: &str) -> f64 {
         .unwrap_or(0.0)
 }
 
+/// Tipo de gravação: nome, filtro do ffmpeg que resolve e campo que vem primeiro (None = não deu pra saber).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Kind {
+    name: &'static str,
+    filter: &'static str,
+    order: Option<&'static str>,
+}
+
 /// Classifica pelo relatório do idet. Na dúvida, entrelaçado: desentrelaçar à toa só amacia,
 /// não desentrelaçar deixa pente na imagem.
-fn classify(idet: &str) -> (&'static str, &'static str) {
+fn classify(idet: &str) -> Kind {
     let multi = idet.rsplit_once("Multi frame detection:").map_or("", |x| x.1);
     let (tff, bff, prog) = (num_after(multi, "TFF:"), num_after(multi, "BFF:"), num_after(multi, "Progressive:"));
     let rep = idet.rsplit_once("Repeated Fields:").map_or("", |x| x.1);
     let (nei, top, bot) = (num_after(rep, "Neither:"), num_after(rep, "Top:"), num_after(rep, "Bottom:"));
     let inter = (tff + bff) / (tff + bff + prog).max(1.0);
     let repeated = (top + bot) / (nei + top + bot).max(1.0);
-    if (0.15..0.6).contains(&repeated) {
+    let order = if tff > bff * 2.0 { Some("tff") } else if bff > tff * 2.0 { Some("bff") } else { None };
+    let (name, filter) = if (0.15..0.6).contains(&repeated) {
         // 3:2 pulldown: 2 de cada 5 quadros repetem um campo (~40%)
-        ("filme telecinado (3:2)", "fieldmatch,bwdif=deint=interlaced,decimate")
+        // send_frame: no modo padrão o bwdif declara o dobro da taxa e o vídeo sai com metade da duração
+        ("filme telecinado (3:2)", "fieldmatch,bwdif=mode=send_frame:deint=interlaced,decimate")
     } else if tff + bff + prog > 0.0 && inter < 0.03 {
         ("progressivo", "null")
     } else {
         ("entrelaçado", BWDIF)
-    }
+    };
+    Kind { name, filter, order }
 }
 
 /// Roda o idet numa amostra do meio do título.
-fn detect(input: &Path, title: u32, duration: f64) -> (&'static str, &'static str) {
+fn detect(input: &Path, title: u32, duration: f64) -> Kind {
     let start = (duration * 0.3).min(300.0);
     let out = tool("ffmpeg")
         .args(["-hide_banner", "-nostdin"])
@@ -550,6 +566,12 @@ fn clock(secs: f64) -> String {
     if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
 }
 
+/// 607.5 → "10:07,50"
+pub fn clock_ms(secs: f64) -> String {
+    let c = (secs * 100.0).round() as u64;
+    format!("{},{:02}", clock((c / 100) as f64), c % 100)
+}
+
 fn output_path(input: &Path, suffix: &str, ext: &str, dest: Option<&Path>) -> PathBuf {
     let (dir, name) = if input.starts_with("/dev") {
         let videos = dirs_videos();
@@ -600,6 +622,23 @@ fn real_titles(titles: &[(u32, f64)]) -> Vec<u32> {
     if v.is_empty() { titles.iter().map(|t| t.0).collect() } else { v }
 }
 
+/// Trechos marcados no preview: valem só pro título em que foram marcados.
+#[derive(Default)]
+pub struct Cuts {
+    source: Option<(PathBuf, u32)>,
+    /// (início, fim) em segundos, em ordem e sem sobreposição
+    spans: Vec<(f64, f64)>,
+    /// corta nos keyframes e copia o vídeo original, sem reconverter
+    copy: bool,
+}
+static CUTS: Mutex<Cuts> = Mutex::new(Cuts { source: None, spans: Vec::new(), copy: false });
+
+/// Trechos marcados desse título (vazio = o título inteiro).
+fn cuts_of(input: &Path, title: u32) -> Vec<(f64, f64)> {
+    let c = CUTS.lock().unwrap();
+    if c.source.as_ref().is_some_and(|(p, t)| p == input && *t == title) { c.spans.clone() } else { vec![] }
+}
+
 /// Progresso somado de todas as partes de uma conversão.
 struct Job {
     started: std::time::Instant,
@@ -626,13 +665,35 @@ fn run(input: &Path, pick: Pick, state: &Mutex<State>, cancel: &AtomicBool) -> R
         // no leitor físico o preindex leria o disco inteiro (minutos); em ISO/pasta custa menos de 1 s
         durs.push(if input.starts_with("/dev") { d } else { title_duration(input, t, true).unwrap_or(d) });
     }
-    let ext = FORMATS[fmt].to_lowercase();
+    // cada título inteiro, ou os trechos marcados dele
+    let copy = CUTS.lock().unwrap().copy;
+    let mut parts: Vec<(u32, f64, Span, f64)> = Vec::new(); // (título, duração do título, trecho, duração do trecho)
+    let mut cut = false;
+    for (&t, &d) in titles.iter().zip(&durs) {
+        let spans = cuts_of(input, t);
+        cut |= !spans.is_empty();
+        if spans.is_empty() {
+            parts.push((t, d, Span { start: 0.0, len: None }, d));
+        }
+        parts.extend(spans.iter().map(|&(a, b)| (t, d, Span { start: a, len: Some(b - a) }, b - a)));
+    }
+    if cut && each {
+        return Err("Os trechos marcados valem para um título só.\nEscolha o título na caixa, ou apague os trechos.".into());
+    }
+    let copy = copy && cut;
+    // a cópia guarda o MPEG-2 original, que só o MKV aceita com qualquer áudio de DVD
+    let ext = if copy { "mkv".into() } else { FORMATS[fmt].to_lowercase() };
+    let joined = joined || parts.len() > 1 && !each;
     let dest = OUT_DIR.lock().unwrap().clone();
-    let final_out = output_path(input, "", &ext, dest.as_deref());
-    let mut job = Job { started: std::time::Instant::now(), done: 0.0, total: durs.iter().sum(), bytes: 0.0 };
-    let n = titles.len();
+    let final_out = output_path(input, if cut { " - corte" } else { "" }, &ext, dest.as_deref());
+    let mut job = Job { started: std::time::Instant::now(), done: 0.0, total: parts.iter().map(|p| p.3).sum(), bytes: 0.0 };
+    if cut {
+        log(state, &format!("Trechos: {}, total {}", parts.len(), clock_ms(job.total)));
+    }
+    let n = parts.len();
     let mut outs: Vec<PathBuf> = Vec::new();
-    for (i, (&t, &d)) in titles.iter().zip(&durs).enumerate() {
+    let mut kinds: std::collections::HashMap<u32, Kind> = Default::default();
+    for (i, &(t, whole, span, d)) in parts.iter().enumerate() {
         let out = if each {
             output_path(input, &format!(" - título {t}"), &ext, dest.as_deref())
         } else if joined && n > 1 {
@@ -640,8 +701,23 @@ fn run(input: &Path, pick: Pick, state: &Mutex<State>, cancel: &AtomicBool) -> R
         } else {
             final_out.clone()
         };
-        let label = if n > 1 { format!("título {t}, {} de {n}", i + 1) } else { format!("título {t}") };
-        if let Err(e) = convert(input, t, d, &out, &label, &job, state, cancel) {
+        let label = match (cut, n > 1) {
+            (true, true) => format!("trecho {} de {n}", i + 1),
+            (true, false) => "trecho".into(),
+            (false, true) => format!("título {t}, {} de {n}", i + 1),
+            (false, false) => format!("título {t}"),
+        };
+        let result = if copy {
+            copy_span(input, t, span, &out, &label, &job, state)
+        } else {
+            let kind = *kinds.entry(t).or_insert_with(|| {
+                set(state, format!("Analisando o tipo de gravação ({label})…"), job.done / job.total);
+                detect(input, t, whole)
+            });
+            convert(input, t, whole, kind, span, d, &out, &label, &job, state, cancel)
+        };
+        let result = if cancel.load(Ordering::SeqCst) { std::fs::remove_file(&out).ok(); Err("Cancelado.".into()) } else { result };
+        if let Err(e) = result {
             if joined {
                 outs.iter().for_each(|o| { std::fs::remove_file(o).ok(); });
             } else if !outs.is_empty() {
@@ -654,13 +730,29 @@ fn run(input: &Path, pick: Pick, state: &Mutex<State>, cancel: &AtomicBool) -> R
         outs.push(out);
     }
     if joined && n > 1 {
-        set(state, "Juntando os títulos num vídeo só…".into(), 1.0);
+        set(state, "Juntando as partes num vídeo só…".into(), 1.0);
         let r = concat(&outs, &final_out, state);
         outs.iter().for_each(|o| { std::fs::remove_file(o).ok(); });
         r?;
         return Ok(final_out);
     }
     Ok(outs.pop().unwrap())
+}
+
+/// Corte sem perda: começa no keyframe anterior ao ponto marcado e copia vídeo e áudio originais.
+fn copy_span(input: &Path, title: u32, span: Span, out: &Path, label: &str, job: &Job, state: &Mutex<State>) -> Result<(), String> {
+    set(state, format!("Copiando {label} sem reconverter…"), job.done / job.total);
+    let mut cmd = tool("ffmpeg");
+    cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"]).args(src_args(input, title)).args(span.args(0.0)).arg("-i").arg(input);
+    cmd.args(["-map", "0:v:0", "-map", "0:a:0?", "-c", "copy"]).arg(out);
+    log(state, &format!("$ {cmd:?}"));
+    let r = cmd.output().map_err(|e| e.to_string())?;
+    let err = String::from_utf8_lossy(&r.stderr);
+    err.lines().for_each(|l| log(state, l));
+    if r.status.success() { Ok(()) } else {
+        std::fs::remove_file(out).ok();
+        Err(format!("Não consegui copiar o trecho:\n{}", err.lines().last().unwrap_or("")))
+    }
 }
 
 /// Junta partes com os mesmos parâmetros de codificação sem reconverter (concat demuxer, -c copy).
@@ -689,25 +781,33 @@ fn concat(parts: &[PathBuf], out: &Path, state: &Mutex<State>) -> Result<(), Str
 }
 
 #[allow(clippy::too_many_arguments)]
-fn convert(input: &Path, title: u32, duration: f64, out: &Path, label: &str, job: &Job, state: &Mutex<State>, cancel: &AtomicBool) -> Result<(), String> {
+fn convert(input: &Path, title: u32, whole: f64, kind: Kind, span: Span, duration: f64, out: &Path, label: &str, job: &Job, state: &Mutex<State>, cancel: &AtomicBool) -> Result<(), String> {
     let (codec, fmt) = (CODEC.load(Ordering::SeqCst), FMT.load(Ordering::SeqCst));
-    log(state, &format!("Título {title} ({})", clock(duration)));
-    set(state, format!("Analisando o tipo de gravação ({label})…"), job.done / job.total);
-    let (kind, deint) = detect(input, title, duration);
-    log(state, &format!("Tipo de gravação: {kind}"));
+    let Kind { name: kind_name, filter: deint, order } = kind;
+    log(state, &format!("Título {title} ({}){}", clock(whole), span.len.map_or(String::new(), |l| format!(", trecho {} + {}", clock_ms(span.start), clock_ms(l)))));
+    log(state, &format!("Tipo de gravação: {kind_name}, campo que vem primeiro: {}", match order { Some("tff") => "o de cima (TFF)", Some(_) => "o de baixo (BFF)", None => "não identificado" }));
+    if deint == BWDIF && order.is_none() {
+        log(state, "Aviso: não deu para identificar a ordem dos campos; usando a do arquivo (BWDIF) ou TFF (QTGMC).");
+    }
     let choice = *ENC_CHOICE.lock().unwrap();
     let (_, enc, pre, tail, enc_args) = pick_encoder(codec, choice)?;
     log(state, &format!("Encoder: {} {enc}", CODECS[codec]));
     let (height, yt_mbps) = RESOLUTIONS[RES.load(Ordering::SeqCst)];
     let mut enc_args = scale_rates(enc_args, yt_mbps);
     log(state, &format!("Resolução: {height}p"));
+    let plan = if motor::MODE.load(Ordering::SeqCst) == 1 || motor::NNEDI.load(Ordering::SeqCst) {
+        let info = motor::video_info(input, title).ok_or("Não consegui ler o vídeo desse título.")?;
+        motor::plan(&info, &kind, height).map(|p| (p, info))
+    } else {
+        None
+    };
     // entrelaçado: tenta desentrelaçar na placa de vídeo; filme/progressivo e plano B ficam na CPU
     let wm = WM.lock().unwrap().clone();
     let logo = wm.path.clone().filter(|p| wm.on && p.is_file());
     let deblock = DEBLOCK.load(Ordering::SeqCst);
     // deblock depois do desentrelaçamento (no quadro entrelaçado misturaria os campos) e antes da escala:
     // as cadeias da placa fazem as duas coisas juntas, então com deblock fica tudo na CPU
-    let gpu = if deint == BWDIF && !deblock {
+    let gpu = if deint == BWDIF && !deblock && plan.is_none() {
         gpu_deint(enc, height, tail)
             .into_iter()
             // com logo, CUDA não: baixar os quadros pro overlay faz o NVENC recusar, e o overlay_cuda sai com 736 linhas e faixa verde
@@ -725,6 +825,24 @@ fn convert(input: &Path, title: u32, duration: f64, out: &Path, label: &str, job
         }
         None => ("CPU", &[][..], format!("{deint},{}{}{tail}", if deblock { "deblock," } else { "" }, scale(height))),
     };
+    // com o motor, o vídeo chega pronto (NNEDI) ou só falta escalar; os quadros por segundo já são os finais
+    let (dname, dpre, filter) = match &plan {
+        None => (dname, dpre, filter),
+        Some((p, _)) => {
+            let (w, h) = p.out;
+            let rate = if p.out_fps() < 48.0 { ",fps=60000/1001" } else { "" }; // filme e progressivo saem em 59,94 como sempre
+            let cuda = format!("hwupload_cuda,scale_cuda=w={w}:h={h}:interp_algo=lanczos,setsar=1{rate}");
+            let cuda_args: &[&str] = &["-init_hw_device", "cuda=gpu", "-filter_hw_device", "gpu"];
+            if p.nnedi {
+                ("motor", &[][..], format!("setsar=1{rate}{tail}"))
+            } else if *enc == "NVIDIA" && logo.is_none() && works_with(cuda_args, pre, &cuda, &enc_args, true) {
+                enc_args = without_pix_fmt(enc_args);
+                ("motor + escala CUDA", cuda_args, cuda)
+            } else {
+                ("motor + escala na CPU", &[][..], format!("scale={w}:{h}:flags=lanczos,setsar=1{rate}{tail}"))
+            }
+        }
+    };
     // o logo entra depois do desentrelaçamento/escala e antes do fim que o encoder pede (VAAPI: hwupload)
     let video = match &logo {
         Some(l) => {
@@ -735,38 +853,84 @@ fn convert(input: &Path, title: u32, duration: f64, out: &Path, label: &str, job
         None => vec!["-map".into(), "0:v:0".into(), "-vf".into(), filter.clone()],
     };
     log(state, &format!("Desentrelaçamento/escala: {dname}{}", if deblock { " + deblocking" } else { "" }));
-    let kind = format!("{kind}, {} {enc}, {height}p", CODECS[codec]);
-    set(state, format!("Convertendo {label} ({kind})…"), job.done / job.total);
+    let kind = format!("{kind_name}, {} {enc}, {height}p", CODECS[codec]);
+    let mode = motor::MODES[motor::MODE.load(Ordering::SeqCst)];
 
-    let mut cmd = tool("ffmpeg");
-    cmd.args(["-hide_banner", "-loglevel", "warning", "-nostdin", "-nostats", "-progress", "pipe:1"])
-        .args(dpre)
-        .args(*pre)
-        .args(src_args(input, title))
-        .arg("-i")
-        .arg(input)
-        .args(&video)
-        .args(["-map", "0:a:0?"])
-        .args(&enc_args)
-        .args(["-c:a", "aac", "-b:a", "192k"])
-        // faststart (índice no começo, toca antes de baixar tudo) só existe em MP4/MOV
-        .args(if FORMATS[fmt] == "MKV" { &[][..] } else { &["-movflags", "+faststart"][..] })
-        .arg(out)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    log(state, &format!("$ {cmd:?}"));
-    let mut child = cmd.spawn().map_err(|e| format!("ffmpeg não encontrado ({e}). Instale o ffmpeg."))?;
-
-    let (stdout, stderr) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+    // ffmpeg que grava o arquivo; `engine`: o vídeo vem do motor pelo stdin e o áudio direto da fonte
+    let encode = |engine: bool| {
+        let mut cmd = tool("ffmpeg");
+        cmd.args(["-hide_banner", "-loglevel", "warning"]).args(if engine { &[][..] } else { &["-nostdin"][..] });
+        cmd.args(["-nostats", "-progress", "pipe:1"]).args(dpre).args(*pre);
+        let source: Vec<std::ffi::OsString> = src_args(input, title).into_iter().chain(span.args(0.0)).map(Into::into).chain(["-i".into(), input.into()]).collect();
+        if engine {
+            cmd.args(["-f", "yuv4mpegpipe", "-i", "pipe:0"]);
+            // as entradas vêm antes das opções de saída: motor, logo (se houver), fonte do áudio
+            let inputs = if logo.is_some() { 2 } else { 0 };
+            cmd.args(&video[..inputs]).arg("-vn").args(&source).args(&video[inputs..]);
+            cmd.args(["-map", if logo.is_some() { "2:a:0?" } else { "1:a:0?" }]);
+        } else {
+            cmd.args(&source).args(&video).args(["-map", "0:a:0?"]);
+        }
+        cmd.args(&enc_args)
+            .args(["-c:a", "aac", "-b:a", "192k"])
+            // os capítulos do DVD não batem mais com um vídeo cortado
+            .args(if span.len.is_some() { &["-map_chapters", "-1"][..] } else { &[][..] })
+            // faststart (índice no começo, toca antes de baixar tudo) só existe em MP4/MOV
+            .args(if FORMATS[fmt] == "MKV" { &[][..] } else { &["-movflags", "+faststart"][..] })
+            .arg("-y")
+            .arg(out);
+        cmd
+    };
     let started = std::time::Instant::now();
-    let mut errs = Vec::new();
+    let go = |cmds: Vec<Command>| {
+        set(state, format!("Convertendo {label} ({kind})…"), job.done / job.total);
+        run_chain(cmds, duration, &format!("Convertendo {label} ({kind})…"), job, state, cancel)
+    };
+    let (result, report) = match &plan {
+        None => (go(vec![encode(false)]), format!("{} | {dname}", if deint == BWDIF { "BWDIF, bob" } else { "sem desentrelaçar campos" })),
+        Some((p, info)) => {
+            log(state, &format!("Motor: {}", p.summary()));
+            set(state, format!("Medindo a placa de vídeo e a CPU ({label})…"), job.done / job.total);
+            let mut probe = p.probe(input, title, whole, cancel, &|l| log(state, l))?;
+            let run = |probe: &motor::Probe| {
+                let [dec, eng] = p.commands(input, title, span, probe).ok_or("O motor não foi encontrado.")?;
+                go(vec![dec, eng, encode(true)])
+            };
+            let mut r = run(&probe);
+            if let Err(e) = &r && probe.backend == "gpu" && !cancel.load(Ordering::SeqCst) {
+                log(state, &format!("Aviso: a placa de vídeo falhou no meio do trabalho; refazendo na CPU. ({e})"));
+                probe.backend = "cpu".into();
+                probe.report += ", falhou no meio: refeito na CPU";
+                r = run(&probe);
+            }
+            let factor = if p.nnedi { format!(" | NNEDI {}x{} → {}x{} ({:.2}x)", info.w, info.h, p.out.0, p.out.1, p.out.1 as f64 / info.h as f64) } else { String::new() };
+            (r, format!("{} | {}{factor}", p.summary(), probe.report))
+        }
+    };
+    let secs = started.elapsed().as_secs_f64();
+    log(state, &format!("Tempo total: {secs:.0} s"));
+    if result.is_err() || cancel.load(Ordering::SeqCst) {
+        std::fs::remove_file(out).ok();
+    } else {
+        log(state, &format!("Relatório ({label}): modo {mode} | {report} | {} {enc} | {} de vídeo em {secs:.0} s", CODECS[codec], clock(duration)));
+    }
+    result
+}
+
+/// Roda os processos ligados um no outro e acompanha o progresso do último (o ffmpeg que grava).
+fn run_chain(cmds: Vec<Command>, duration: f64, title: &str, job: &Job, state: &Mutex<State>, cancel: &AtomicBool) -> Result<(), String> {
+    cmds.iter().for_each(|c| log(state, &format!("$ {c:?}")));
+    let mut chain = Chain::spawn(cmds)?;
+    let errs: Vec<_> = chain.0.iter_mut().map(|c| c.stderr.take().unwrap()).collect();
+    let stdout = chain.0.last_mut().unwrap().stdout.take().unwrap();
+    let mut said: Vec<String> = Vec::new();
     std::thread::scope(|sc| {
-        // avisos/erros do ffmpeg vão pro log na hora
-        let reader = sc.spawn(|| BufReader::new(stderr).lines().map_while(Result::ok).inspect(|l| log(state, l)).collect());
+        // avisos/erros vão pro log na hora
+        let readers: Vec<_> = errs.into_iter().map(|e| sc.spawn(|| BufReader::new(e).lines().map_while(Result::ok).inspect(|l| log(state, l)).collect::<Vec<_>>())).collect();
         let (mut frame, mut fps, mut speed, mut p, mut bytes) = (String::new(), String::new(), String::new(), 0.0, 0.0);
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
             if cancel.load(Ordering::SeqCst) {
-                child.kill().ok();
+                chain.kill();
                 break;
             }
             let Some((k, v)) = line.split_once('=') else { continue };
@@ -785,24 +949,25 @@ fn convert(input: &Path, title: u32, duration: f64, out: &Path, label: &str, job
                     } else {
                         String::new()
                     };
-                    set(state, format!("Convertendo {label} ({kind})… {:.0}%{left}", all * 100.0), all);
+                    set(state, format!("{title} {:.0}%{left}", all * 100.0), all);
                 }
                 "progress" => log(state, &format!("{:5.1}%  frame={frame}  fps={fps}  velocidade={speed}", p * 100.0)),
                 _ => {}
             }
         }
-        errs = reader.join().unwrap_or_default();
+        for r in readers {
+            said.extend(r.join().unwrap_or_default());
+        }
     });
-    let status = child.wait().map_err(|e| e.to_string())?;
-    log(state, &format!("Tempo total: {:.0} s", started.elapsed().as_secs_f64()));
-
+    let mut ok = true;
+    for c in &mut chain.0 {
+        ok &= c.wait().map_err(|e| e.to_string())?.success();
+    }
     if cancel.load(Ordering::SeqCst) {
-        std::fs::remove_file(out).ok();
         return Err("Cancelado.".into());
     }
-    if !status.success() {
-        std::fs::remove_file(out).ok();
-        return Err(format!("Falhou:\n{}", errs[errs.len().saturating_sub(3)..].join("\n")));
+    if !ok {
+        return Err(format!("Falhou:\n{}", said[said.len().saturating_sub(3)..].join("\n")));
     }
     Ok(())
 }
@@ -820,15 +985,16 @@ fn config_path() -> Option<PathBuf> {
     Some(dir.join("dvd2mp4.conf"))
 }
 
-/// Uma linha por escolha: codec, resolução, formato (índices) e nome do encoder.
+/// Uma linha por escolha, sempre na mesma ordem; opção nova entra no fim e a versão do app fica na linha 19.
 fn settings_text() -> String {
     let i = |a: &AtomicUsize| a.load(Ordering::SeqCst);
     let dest = OUT_DIR.lock().unwrap().as_ref().map(|d| d.display().to_string()).unwrap_or_default();
     let wm = WM.lock().unwrap().clone();
     let logo = wm.path.as_ref().map(|d| d.display().to_string()).unwrap_or_default();
     format!(
-        "{}\n{}\n{}\n{}\n{dest}\n{logo}\n{}\n{}\n{}\n{}\n{}\n{}\n",
-        i(&CODEC), i(&RES), i(&FMT), ENC_CHOICE.lock().unwrap(), wm.size, wm.opacity, wm.x, wm.y, u8::from(wm.on), u8::from(DEBLOCK.load(Ordering::SeqCst))
+        "{}\n{}\n{}\n{}\n{dest}\n{logo}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+        i(&CODEC), i(&RES), i(&FMT), ENC_CHOICE.lock().unwrap(), wm.size, wm.opacity, wm.x, wm.y, u8::from(wm.on), u8::from(DEBLOCK.load(Ordering::SeqCst)),
+        i(&motor::MODE), i(&motor::PRESET), i(&motor::BACKEND), u8::from(motor::FIX.load(Ordering::SeqCst)), u8::from(motor::NNEDI.load(Ordering::SeqCst)), i(&motor::FRAME), env!("CARGO_PKG_VERSION")
     )
 }
 
@@ -854,8 +1020,23 @@ fn apply_settings(text: &str) {
         }
     }
     // configuração sem essa linha (v0.3.0 antiga): ligada se tinha imagem
-    wm.on = wm.path.is_some() && l.next().is_none_or(|v| v == "1");
+    let on = l.next().is_none_or(|v| v == "1"); // lida mesmo sem imagem, senão as linhas seguintes escorregam
+    wm.on = wm.path.is_some() && on;
     DEBLOCK.store(l.next() == Some("1"), Ordering::SeqCst);
+    // v0.5: configuração antiga sem estas linhas fica no BWDIF de sempre
+    let mut index = |a: &AtomicUsize, len: usize| {
+        if let Some(v) = l.next().and_then(|v| v.parse().ok()).filter(|v| *v < len) {
+            a.store(v, Ordering::SeqCst);
+        }
+    };
+    index(&motor::MODE, motor::MODES.len());
+    index(&motor::PRESET, motor::PRESETS.len());
+    index(&motor::BACKEND, motor::BACKENDS.len());
+    motor::FIX.store(l.next() != Some("0"), Ordering::SeqCst);
+    motor::NNEDI.store(l.next() == Some("1"), Ordering::SeqCst);
+    if let Some(v) = l.next().and_then(|v| v.parse().ok()).filter(|v| *v < motor::FRAMES.len()) {
+        motor::FRAME.store(v, Ordering::SeqCst);
+    }
 }
 
 fn save_settings() {
@@ -950,14 +1131,14 @@ fn watermark_window(src: Option<(PathBuf, u32, f64)>, mainbtn: Button) {
     let mut win = Window::default().with_size(680, 640).with_label("Marca d'água");
     let mut view = Frame::new(20, 20, 640, PREVIEW_H as i32, "Carregando o quadro do DVD…");
     view.set_frame(FrameType::FlatBox);
-    view.set_color(Color::from_rgb(10, 10, 10));
+    view.set_color(theme::field());
     let mut pickb = Button::new(20, 395, 180, 30, "🖼 Escolher imagem…");
     let mut use_check = CheckButton::new(210, 395, 190, 30, " Usar marca d'água");
-    use_check.set_label_size(15);
+    theme::check_style(&mut use_check);
     use_check.set_checked(WM.lock().unwrap().on);
     let mut hint = Frame::new(400, 395, 260, 30, "Clique ou arraste no vídeo");
     hint.set_label_size(13);
-    hint.set_label_color(Color::from_rgb(160, 160, 160));
+    hint.set_label_color(theme::weak());
     let wm0 = WM.lock().unwrap().clone();
     let mut size = HorNiceSlider::new(130, 445, 530, 24, "Tamanho");
     size.set_bounds(0.03, 0.5);
@@ -974,19 +1155,14 @@ fn watermark_window(src: Option<(PathBuf, u32, f64)>, mainbtn: Button) {
     for sl in [&mut size, &mut opacity, &mut xs, &mut ys] {
         sl.set_align(Align::Left);
         sl.set_label_size(15);
-        sl.set_color(Color::from_rgb(60, 60, 60));
-        sl.set_selection_color(Color::from_rgb(0, 92, 128));
+        sl.set_color(theme::button());
+        sl.set_selection_color(theme::accent());
         sl.set_frame(FrameType::RFlatBox);
         sl.set_trigger(CallbackTrigger::Release);
     }
     let mut done = Button::new(560, 600, 100, 30, "Pronto");
-    for b in [&mut pickb, &mut done] {
-        b.set_frame(FrameType::RFlatBox);
-        b.set_down_frame(FrameType::RFlatBox);
-        b.set_color(Color::from_rgb(60, 60, 60));
-        b.set_selection_color(Color::from_rgb(90, 90, 90));
-        b.set_label_size(15);
-    }
+    theme::button_style(&mut pickb);
+    theme::primary(&mut done);
     win.end();
     win.make_modal(true);
     win.show();
@@ -1111,32 +1287,160 @@ fn watermark_window(src: Option<(PathBuf, u32, f64)>, mainbtn: Button) {
     done.set_callback(move |_| w.hide());
 }
 
+const WIDTH: i32 = 800;
+const CHANGES: &str = include_str!("../MUDANCAS.txt");
+
+/// Novidades das versões depois de `last` até a atual (sem saber a anterior: só as da atual).
+fn changes_since(last: Option<&str>) -> String {
+    let current = env!("CARGO_PKG_VERSION");
+    CHANGES.split("\n\n").filter(|b| {
+        let v = b.lines().next().unwrap_or("").trim_start_matches('v').trim();
+        !newer(v, current) && last.map_or(v == current, |l| newer(v, l))
+    }).collect::<Vec<_>>().join("\n\n").trim().to_string()
+}
+
+/// Versão que gravou a configuração: Some(None) = de antes de ela ser anotada; None = primeira vez que o app abre.
+fn settings_version(text: Option<&str>) -> Option<Option<&str>> {
+    text.map(|t| t.lines().nth(18).filter(|v| v.contains('.')))
+}
+
+/// Pop-up único depois de uma atualização, com as novidades.
+fn changes_window(text: &str) {
+    let mut win = Window::default().with_size(560, 400).with_label("Novidades");
+    let mut head = Frame::new(20, 14, 520, 30, None);
+    head.set_label(&format!("Atualizado para a versão {}", env!("CARGO_PKG_VERSION")));
+    head.set_label_size(18);
+    head.set_label_color(theme::accent());
+    let mut view = TextDisplay::new(20, 54, 520, 290, "");
+    let mut buf = TextBuffer::default();
+    buf.set_text(text);
+    view.set_buffer(buf);
+    view.wrap_mode(fltk::text::WrapMode::AtBounds, 0);
+    view.set_frame(FrameType::RFlatBox);
+    view.set_color(theme::field());
+    view.set_text_color(theme::text());
+    view.set_text_size(14);
+    let mut ok = Button::new(440, 356, 100, 30, "Entendi");
+    theme::primary(&mut ok);
+    win.end();
+    win.make_modal(true);
+    win.show();
+    ok.set_callback(move |_| win.hide());
+}
+
+/// Coluna da direita: motor de desentrelaçamento, correção, upscale e cortes. Devolve (o que trava durante a conversão, botão do preview, texto dos trechos).
+fn side_panel() -> (fltk::group::Group, Button, Frame) {
+    let mut g = fltk::group::Group::new(520, 12, 260, 344, None);
+    g.set_frame(FrameType::RFlatBox);
+    g.set_color(theme::group());
+    let mut head = Frame::new(532, 18, 236, 24, "Desentrelaçar com");
+    head.set_align(Align::Inside | Align::Left);
+    head.set_label_size(15);
+    let mut bwdif = Button::new(532, 46, 114, 32, "BWDIF");
+    let mut qtgmc = Button::new(654, 46, 114, 32, "QTGMC");
+    bwdif.set_tooltip("Rápido e leve");
+    qtgmc.set_tooltip("Mais lento e bem mais limpo: aproveita os quadros vizinhos");
+    theme::button_style(&mut bwdif);
+    theme::button_style(&mut qtgmc);
+    let mut preset = Choice::new(628, 88, 140, 30, "Preset:");
+    preset.add_choice(&motor::PRESETS.join("|"));
+    preset.set_value(motor::PRESET.load(Ordering::SeqCst) as i32);
+    preset.set_tooltip("De Draft (mais rápido) a Placebo (mais lento)");
+    let mut backend = Choice::new(628, 126, 140, 30, "Processar na:");
+    backend.add_choice(&motor::BACKENDS.map(|b| b.0).join("|"));
+    backend.set_value(motor::BACKEND.load(Ordering::SeqCst) as i32);
+    backend.set_tooltip("Automático mede as duas e usa a mais rápida. A placa só entra se der o mesmo resultado da CPU.");
+    let mut fix = CheckButton::new(532, 166, 236, 28, " Corrigir erros do DVD");
+    fix.set_checked(motor::FIX.load(Ordering::SeqCst));
+    fix.set_tooltip("Só refaz o que está estragado: blocos, quadros repetidos, campos trocados. Funciona com QTGMC ou NNEDI.");
+    let mut nnedi = CheckButton::new(532, 198, 236, 28, " Upscale NNEDI");
+    nnedi.set_checked(motor::NNEDI.load(Ordering::SeqCst));
+    nnedi.set_tooltip("Amplia até a resolução escolhida com contornos mais lisos que o upscale comum");
+    let mut quadro = Choice::new(600, 232, 168, 30, "Quadro:");
+    quadro.add_choice(&motor::FRAMES.join("|"));
+    quadro.set_value(motor::FRAME.load(Ordering::SeqCst) as i32);
+    let mut cuts = Button::new(532, 280, 236, 36, "✂ Preview e cortes");
+    theme::button_style(&mut cuts);
+    let mut info = Frame::new(532, 320, 236, 30, "");
+    info.set_label_size(13);
+    info.set_label_color(theme::weak());
+    info.set_align(Align::Inside | Align::Wrap | Align::Center);
+    g.end();
+    theme::check_style(&mut fix);
+    theme::check_style(&mut nnedi);
+    for c in [&mut preset, &mut backend, &mut quadro] {
+        theme::choice_style(c);
+    }
+    // mostra só o que vale pro modo escolhido
+    let refresh = {
+        let (mut bwdif, mut qtgmc, mut preset, mut backend, mut quadro, mut fix, nnedi, mut g) =
+            (bwdif.clone(), qtgmc.clone(), preset.clone(), backend.clone(), quadro.clone(), fix.clone(), nnedi.clone(), g.clone());
+        move || {
+            let (q, n) = (motor::MODE.load(Ordering::SeqCst) == 1, motor::NNEDI.load(Ordering::SeqCst));
+            theme::toggle(&mut bwdif, !q);
+            theme::toggle(&mut qtgmc, q);
+            nnedi.set_checked(n);
+            if q { preset.show() } else { preset.hide() }
+            if q || n { backend.show() } else { backend.hide() }
+            if q || n { fix.activate() } else { fix.deactivate() }
+            if n { quadro.show() } else { quadro.hide() }
+            g.redraw();
+        }
+    };
+    refresh.clone()();
+    // liga algo que precisa do motor: confere antes que ele abre neste computador
+    let try_engine = || match motor::ready() {
+        Ok(_) => true,
+        Err(e) => { dialog::alert_default(&e); false }
+    };
+    let mut rf = refresh.clone();
+    bwdif.set_callback(move |_| {
+        motor::MODE.store(0, Ordering::SeqCst);
+        save_settings();
+        rf();
+    });
+    let mut rf = refresh.clone();
+    qtgmc.set_callback(move |_| {
+        if try_engine() {
+            motor::MODE.store(1, Ordering::SeqCst);
+            save_settings();
+            rf();
+        }
+    });
+    let mut rf = refresh.clone();
+    nnedi.set_callback(move |c| {
+        motor::NNEDI.store(c.is_checked() && try_engine(), Ordering::SeqCst);
+        save_settings();
+        rf();
+    });
+    fix.set_callback(|c| {
+        motor::FIX.store(c.is_checked(), Ordering::SeqCst);
+        save_settings();
+    });
+    for (c, a) in [(&mut preset, &motor::PRESET), (&mut backend, &motor::BACKEND), (&mut quadro, &motor::FRAME)] {
+        c.set_callback(move |c| {
+            a.store(c.value().max(0) as usize, Ordering::SeqCst);
+            save_settings();
+        });
+    }
+    (g, cuts, info)
+}
+
 fn main() {
-    if let Some(text) = config_path().and_then(|p| std::fs::read_to_string(p).ok()) {
-        apply_settings(&text);
+    let saved = config_path().and_then(|p| std::fs::read_to_string(p).ok());
+    if let Some(text) = &saved {
+        apply_settings(text);
     }
     if let Some((target, _)) = install_target() {
         std::fs::remove_file(target.with_extension("old.exe")).ok(); // sobra da última atualização no Windows
     }
     let app = app::App::default().with_scheme(app::Scheme::Gtk);
-    // tema escuro com as cores do egui
-    app::background(27, 27, 27);
-    app::background2(10, 10, 10);
-    app::foreground(210, 210, 210);
-    app::set_selection_color(0, 92, 128);
-    app::set_visible_focus(false);
-    let (fill, hover) = (Color::from_rgb(10, 10, 10), Color::from_rgb(0, 92, 128));
-    let style = |b: &mut Button| {
-        b.set_frame(FrameType::RFlatBox);
-        b.set_down_frame(FrameType::RFlatBox);
-        b.set_color(Color::from_rgb(60, 60, 60));
-        b.set_selection_color(Color::from_rgb(90, 90, 90));
-        b.set_label_size(15);
-    };
+    theme::apply();
+    let (fill, hover) = (theme::field(), theme::selected());
     let shared: Shared = Default::default();
     let selected: Rc<RefCell<Option<PathBuf>>> = Default::default();
 
-    let mut win = Window::default().with_size(520, 500).with_label("DVD para MP4");
+    let mut win = Window::default().with_size(WIDTH, 500).with_label("DVD para MP4");
     let mut title = Frame::new(0, 12, 520, 34, "DVD → MP4 (59,94 fps)");
     title.set_label_size(20);
     title.set_label_color(Color::White);
@@ -1190,12 +1494,9 @@ fn main() {
     });
     let mut titlesel = Choice::new(72, 286, 428, 30, "Título:");
     titlesel.deactivate();
+    titlesel.set_callback(|_| app::awake()); // o texto dos trechos muda com o título
     for c in [&mut codec, &mut res, &mut fmt, &mut encsel, &mut titlesel] {
-        c.set_frame(FrameType::RFlatBox);
-        c.set_down_frame(FrameType::RFlatBox);
-        c.set_color(Color::from_rgb(60, 60, 60));
-        c.set_label_size(15);
-        c.set_text_size(15);
+        theme::choice_style(c);
     }
     res.set_callback(|c| {
         RES.store(c.value().max(0) as usize, Ordering::SeqCst);
@@ -1203,7 +1504,7 @@ fn main() {
     });
     let mut wmbtn = Button::new(20, 326, 340, 30, "");
     let mut deblock = CheckButton::new(372, 326, 128, 30, " Deblocking");
-    deblock.set_label_size(15);
+    theme::check_style(&mut deblock);
     deblock.set_checked(DEBLOCK.load(Ordering::SeqCst));
     deblock.set_tooltip("Suaviza os quadradinhos de DVD com pouco bitrate (fica mais lento: usa a CPU)");
     deblock.set_callback(|c| {
@@ -1213,37 +1514,42 @@ fn main() {
     let mut bar = Progress::new(20, 370, 480, 22, "");
     bar.set_maximum(1.0);
     bar.set_frame(FrameType::RFlatBox);
-    bar.set_color(Color::from_rgb(60, 60, 60));
-    bar.set_selection_color(hover);
+    bar.set_color(theme::button());
+    bar.set_selection_color(theme::accent().darker());
     bar.set_label_color(Color::White);
     let mut status = Frame::new(20, 396, 480, 54, "");
     status.set_align(Align::Inside | Align::Wrap | Align::Center);
     let mut go = Button::new(20, 456, 120, 30, "▶ Iniciar");
-    go.set_color(hover);
-    go.set_selection_color(Color::from_rgb(0, 120, 165));
-    go.set_label_color(Color::White);
+    theme::primary(&mut go);
     go.deactivate();
     let mut cancel = Button::new(20, 456, 120, 30, "Cancelar");
     let mut open = Button::new(150, 456, 200, 30, "Abrir pasta do vídeo");
     let mut logbtn = Button::new(380, 456, 120, 30, "Ver log ▾");
     for b in [&mut iso, &mut dir, &mut drive, &mut savebtn, &mut wmbtn, &mut cancel, &mut open, &mut logbtn] {
-        style(b);
+        theme::button_style(b);
     }
-    go.set_frame(FrameType::RFlatBox);
-    go.set_down_frame(FrameType::RFlatBox);
-    go.set_label_size(15);
+    let (mut side, mut cutbtn, mut cutinfo) = side_panel();
     let mut logbuf = TextBuffer::default();
-    let mut logview = TextDisplay::new(20, 500, 480, 250, "");
+    let mut logview = TextDisplay::new(20, 500, WIDTH - 40, 250, "");
     logview.set_buffer(logbuf.clone());
     logview.set_frame(FrameType::RFlatBox);
     logview.set_color(fill);
-    logview.set_text_color(Color::from_rgb(190, 190, 190));
+    logview.set_text_color(theme::text());
     logview.set_text_font(Font::Courier);
     logview.set_text_size(12);
     logview.hide();
     win.end();
     win.make_resizable(false);
+    win.set_icon(SvgImage::from_data(include_str!("../ci/dvd2mp4.svg")).ok());
+    win.set_callback(|_| if app::event() == Event::Close { app::quit() }); // fecha o preview junto
     win.show();
+    if let Some(last) = settings_version(saved.as_deref()) && last != Some(env!("CARGO_PKG_VERSION")) {
+        let text = changes_since(last);
+        if !text.is_empty() {
+            changes_window(&text);
+        }
+    }
+    save_settings(); // anota a versão: o pop-up não aparece de novo
 
     if !Path::new(DRIVE).exists() {
         drive.hide();
@@ -1310,6 +1616,27 @@ fn main() {
         });
         watermark_window(src, b.clone());
     });
+    let chosen = {
+        let (st, ts) = (shared.0.clone(), titlesel.clone());
+        move || st.lock().unwrap().titles.as_ref().and_then(|(p, t)| {
+            let i = usize::try_from(ts.value()).ok().filter(|i| *i < t.len()).unwrap_or(longest(t));
+            t.get(i).map(|&(n, d)| (p.clone(), n, d))
+        })
+    };
+    {
+        let (st, chosen, ts) = (shared.0.clone(), chosen.clone(), titlesel.clone());
+        cutbtn.set_callback(move |_| {
+            let Some(src) = chosen() else { return };
+            // cortes são de um título só: em "todos", passa pro título que vai aparecer
+            if let Some(i) = st.lock().unwrap().titles.as_ref().and_then(|(_, t)| t.iter().position(|x| x.0 == src.1)) {
+                ts.clone().set_value(i as i32);
+            }
+            // duração exata: a do IFO pode mentir
+            let real = if src.0.starts_with("/dev") { None } else { title_duration(&src.0, src.1, true) };
+            let chosen = chosen.clone();
+            preview::window((src.0, src.1, real.unwrap_or(src.2)), st.clone(), move || chosen().map(|s| (s.0, s.1)), app::awake);
+        });
+    }
     let flag = shared.1.clone();
     cancel.set_callback(move |_| flag.store(true, Ordering::SeqCst));
     let st = shared.0.clone();
@@ -1324,10 +1651,10 @@ fn main() {
     logbtn.set_callback(move |b| {
         if lv.visible() {
             lv.hide();
-            w.set_size(520, 500);
+            w.set_size(WIDTH, 500);
             b.set_label("Ver log ▾");
         } else {
-            w.set_size(520, 765);
+            w.set_size(WIDTH, 765);
             lv.show();
             b.set_label("Ocultar log ▴");
         }
@@ -1411,6 +1738,10 @@ fn main() {
             titlesel.redraw();
             listed = fresh;
         }
+        // os trechos são do título em que foram marcados
+        let title = listed.as_ref().and_then(|(p, t)| Some((p.clone(), t.get(usize::try_from(titlesel.value()).ok()?)?.0)));
+        let spans = title.map(|(p, t)| cuts_of(&p, t)).unwrap_or_default();
+        cutinfo.set_label(&if spans.is_empty() { String::new() } else { preview::describe(&spans, 0.0) });
         let ready = listed.as_ref().is_some_and(|(_, t)| !t.is_empty());
         if s.log.len() < shown {
             logbuf.set_text(""); // nova conversão zerou o log
@@ -1431,11 +1762,14 @@ fn main() {
             if s.running { c.deactivate() } else { c.activate() }
         }
         // marca d'água só com DVD escolhido: o preview mostra um quadro dele
+        if ready && !s.running { cutbtn.activate() } else { cutbtn.deactivate() }
+        if s.running { side.deactivate() } else { side.activate() }
         if ready && !s.running { titlesel.activate(); go.activate(); wmbtn.activate() } else { titlesel.deactivate(); go.deactivate(); wmbtn.deactivate() }
         if s.running || s.progress > 0.0 { bar.show() } else { bar.hide() }
         if s.running { cancel.show(); go.hide() } else { cancel.hide(); go.show() }
         if !s.running && s.output.is_some() { open.show() } else { open.hide() }
     }
+    preview::clean_cache();
 }
 
 #[cfg(test)]
@@ -1456,10 +1790,10 @@ mod tests {
     }
     #[test]
     fn classify_kinds() {
-        assert_eq!(classify(&report([2000, 0, 0], [0, 0, 2000])).0, "progressivo");
-        assert_eq!(classify(&report([601, 200, 200], [1001, 0, 0])).0, "filme telecinado (3:2)");
-        assert_eq!(classify(&report([1990, 5, 5], [1900, 0, 100])).0, "entrelaçado");
-        assert_eq!(classify("").0, "entrelaçado");
+        assert_eq!(classify(&report([2000, 0, 0], [0, 0, 2000])).name, "progressivo");
+        assert_eq!(classify(&report([601, 200, 200], [1001, 0, 0])).name, "filme telecinado (3:2)");
+        assert_eq!(classify(&report([1990, 5, 5], [1900, 0, 100])).name, "entrelaçado");
+        assert_eq!(classify("").name, "entrelaçado");
     }
 
     /// Conversão real: DVD=/caminho [CODEC=0|1|2] [RES=0|1|2] [FMT=0|1|2] [ENC=NVIDIA|CPU|…] cargo test --release -- --ignored --nocapture
@@ -1483,6 +1817,13 @@ mod tests {
         FMT.store(std::env::var("FMT").map_or(0, |c| c.parse().unwrap()), Ordering::SeqCst);
         RES.store(std::env::var("RES").map_or(2, |c| c.parse().unwrap()), Ordering::SeqCst);
         DEBLOCK.store(std::env::var("DEBLOCK").is_ok(), Ordering::SeqCst);
+        let on = |k: &str, a: &AtomicUsize| a.store(std::env::var(k).map_or(a.load(Ordering::SeqCst), |c| c.parse().unwrap()), Ordering::SeqCst);
+        on("MODE", &motor::MODE);
+        on("PRESET", &motor::PRESET);
+        on("BACKEND", &motor::BACKEND);
+        on("FRAME", &motor::FRAME);
+        motor::NNEDI.store(std::env::var("NNEDI").is_ok(), Ordering::SeqCst);
+        motor::FIX.store(std::env::var("NOFIX").is_err(), Ordering::SeqCst);
         let dvd = std::env::var("DVD").unwrap();
         let t = list_titles(Path::new(&dvd));
         if let Ok(logo) = std::env::var("LOGO") {
@@ -1496,6 +1837,11 @@ mod tests {
             Ok(n) => Pick::One(n.parse().unwrap()),
             Err(_) => Pick::One(t[longest(&t)].0),
         };
+        // CUTS=10-15,20.5-22 [COPY=1]
+        if let (Ok(c), Pick::One(t)) = (std::env::var("CUTS"), &pick) {
+            let spans = c.split(',').map(|s| { let (a, b) = s.split_once('-').unwrap(); (a.parse().unwrap(), b.parse().unwrap()) }).collect();
+            *CUTS.lock().unwrap() = Cuts { source: Some((dvd.clone().into(), *t)), spans, copy: std::env::var("COPY").is_ok() };
+        }
         let out = run(Path::new(&dvd), pick, &state, &AtomicBool::new(false));
         let s = state.lock().unwrap();
         println!("{}\nÚLTIMA MSG: {}", s.log, s.msg);
@@ -1522,13 +1868,19 @@ mod tests {
     fn settings_roundtrip() {
         let tmp = std::env::temp_dir().display().to_string();
         let logo = std::env::current_exe().unwrap().display().to_string(); // qualquer arquivo que exista
-        apply_settings(&format!("1\n0\n2\nCPU\n{tmp}\n{logo}\n0.2\n0.5\n0\n1\n0\n1\n"));
-        assert_eq!(settings_text(), format!("1\n0\n2\nCPU\n{tmp}\n{logo}\n0.2\n0.5\n0\n1\n0\n1\n")); // desligada, imagem guardada, deblock ligado
-        apply_settings(&format!("1\n0\n2\nCPU\n{tmp}\n{logo}\n0.2\n0.5\n0\n1\n")); // config antiga sem a linha: liga
+        let base = format!("1\n0\n2\nCPU\n{tmp}\n{logo}\n0.2\n0.5\n0\n1\n");
+        let v = env!("CARGO_PKG_VERSION");
+        apply_settings(&format!("{base}0\n1\n1\n10\n2\n0\n1\n2\n"));
+        assert_eq!(settings_text(), format!("{base}0\n1\n1\n10\n2\n0\n1\n2\n{v}\n")); // logo desligado mas guardado, deblock, QTGMC Placebo na placa…
+        for (i, a) in [(0, &motor::MODE), (7, &motor::PRESET), (0, &motor::BACKEND), (0, &motor::FRAME)] {
+            a.store(i, Ordering::SeqCst);
+        }
+        apply_settings(&base); // configuração antiga sem as linhas novas: logo ligado, BWDIF, Slow, Auto, correção ligada
         assert!(WM.lock().unwrap().on);
+        assert!(settings_text().ends_with(&format!("\n1\n0\n0\n7\n0\n1\n0\n0\n{v}\n")));
         // inválidos mantêm o padrão
-        apply_settings("9\nlixo\n1\nPlacaInexistente\n/pasta/que/nao/existe\n/logo/sumiu.png\n7\n0\n-1\nx\n");
-        assert_eq!(settings_text(), "1\n0\n1\nCPU\n\n\n0.2\n0.5\n0\n1\n0\n0\n");
+        apply_settings("9\nlixo\n1\nPlacaInexistente\n/pasta/que/nao/existe\n/logo/sumiu.png\n7\n0\n-1\nx\n0\n0\n5\n11\nx\n?\n?\n9\n");
+        assert_eq!(settings_text(), format!("1\n0\n1\nCPU\n\n\n0.2\n0.5\n0\n1\n0\n0\n0\n7\n0\n1\n0\n0\n{v}\n"));
         apply_settings("0\n2\n0\nAutomático\n");
     }
 
@@ -1672,6 +2024,33 @@ mod tests {
         assert_eq!(parse_duration("Input #0, dvdvideo\n  Duration: 00:12:41.76, start: 0.0"), Some(761.76));
         assert_eq!(parse_duration("Duration: N/A, start"), None);
         assert_eq!(parse_duration("Error opening input files: Stream not found"), None);
+    }
+
+    /// 40 quadros de filme viram 50 no DVD; desfeitos, têm que durar o mesmo tempo.
+    #[test]
+    fn film_keeps_duration() {
+        let kind = classify("Repeated Fields: Neither: 60 Top: 20 Bottom: 20\nMulti frame detection: TFF: 60 BFF: 0 Progressive: 40 Undetermined: 0");
+        assert_eq!(kind.name, "filme telecinado (3:2)");
+        let out = tool("ffmpeg")
+            .args(["-hide_banner", "-f", "lavfi", "-i", "testsrc2=s=720x480:r=24000/1001:d=4,noise=alls=8:allf=t,telecine=pattern=23"])
+            .args(["-vf", &format!("{},fps=60000/1001", kind.filter), "-f", "null", "-"])
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&out.stderr).into_owned();
+        let frames = num_after(&log[log.rfind("frame=").unwrap()..], "frame=");
+        assert!((235.0..245.0).contains(&frames), "{frames} quadros");
+    }
+
+    #[test]
+    fn changelog_once() {
+        let v = env!("CARGO_PKG_VERSION");
+        assert!(CHANGES.starts_with(&format!("v{v}\n")), "falta a versão {v} no MUDANCAS.txt");
+        assert_eq!(settings_version(None), None); // primeira instalação: sem pop-up
+        assert_eq!(settings_version(Some("1\n0\n")), Some(None)); // veio de uma versão que não anotava
+        assert_eq!(settings_version(Some(&settings_text())), Some(Some(v))); // já viu
+        assert!(changes_since(None).starts_with(&format!("v{v}")));
+        assert!(!changes_since(Some("0.0.1")).is_empty());
+        assert_eq!(changes_since(Some(v)), "");
     }
 
     #[test]

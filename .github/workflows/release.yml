@@ -81,10 +81,21 @@ jobs:
           [ "$RUNNER_OS" = macOS ] && need="$need h264_videotoolbox hevc_videotoolbox"
           for e in $need; do grep -q " $e " ../enc.txt || { echo "ffmpeg sem $e"; exit 1; }; done
 
+      - uses: astral-sh/setup-uv@v6
+        with: { enable-cache: false }
+      - name: motor do QTGMC/NNEDI
+        run: |
+          ci/motor.sh ${{ matrix.name }} .
+          # no Mac ARM cruzado não dá pra executar; os outros rodam os 11 presets de verdade
+          if [ -z "${{ matrix.cross }}" ]; then ci/testa-motor.sh motor-pronto pkg/ffmpeg; else file motor-pronto/python/bin/python3.13 | grep arm64; fi
+
       - name: compilar
         run: |
-          # Windows: exe portátil único, com o ffmpeg dentro
-          if [ "$RUNNER_OS" = Windows ]; then export DVD2MP4_FFMPEG="$PWD/pkg/ffmpeg.exe" F="--features embed-ffmpeg"; fi
+          # Windows: exe portátil único, com o ffmpeg e o motor dentro
+          if [ "$RUNNER_OS" = Windows ]; then
+            mkdir -p tgz && mv motor-pronto tgz/motor && tar -czf motor.tgz -C tgz motor
+            export DVD2MP4_FFMPEG="$PWD/pkg/ffmpeg.exe" DVD2MP4_MOTOR_TGZ="$PWD/motor.tgz" F="--features embed-ffmpeg"
+          fi
           cargo build --release --target ${{ matrix.target }} $F
 
       - name: empacotar
@@ -98,7 +109,7 @@ jobs:
           elif [ "$RUNNER_OS" = Linux ]; then
             # AppImage: um arquivo só, com ícone e atalho; o ffmpeg vai junto em usr/bin, ao lado do app
             out=dvd2mp4-${{ matrix.name }}.AppImage
-            mkdir -p AppDir/usr/bin && cp pkg/dvd2mp4 pkg/ffmpeg AppDir/usr/bin/
+            mkdir -p AppDir/usr/bin && cp pkg/dvd2mp4 pkg/ffmpeg AppDir/usr/bin/ && cp -r motor-pronto AppDir/usr/bin/motor
             cp ci/dvd2mp4.desktop ci/dvd2mp4.svg AppDir/
             printf '#!/bin/sh\nexec "$(dirname "$(readlink -f "$0")")/usr/bin/dvd2mp4" "$@"\n' > AppDir/AppRun && chmod +x AppDir/AppRun
             curl -fsSL -o appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-$(uname -m).AppImage
@@ -110,6 +121,7 @@ jobs:
             bundle="dmg/DVD para MP4.app" && app="$bundle/Contents"
             mkdir -p "$app/MacOS" "$app/Resources"
             mv pkg/dvd2mp4 pkg/ffmpeg "$app/MacOS/"
+            mv motor-pronto "$app/Resources/motor"
             # ícone e fundo já vêm em PNG no repositório: o librsvg no Mac Intel compila do zero (~1 h)
             # (gerados com rsvg-convert a partir de ci/dvd2mp4.svg e ci/dmg-fundo.svg)
             iconutil -c icns ci/icon.iconset -o "$app/Resources/dvd2mp4.icns"
