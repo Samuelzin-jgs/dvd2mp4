@@ -9,7 +9,7 @@ DVD para MP4 — converte DVD (ISO, pasta VIDEO_TS, MKV remuxado do DVD ou disco
 
 Opções (ficam salvas para a próxima vez):
   Codec      H.264 (padrão, toca em tudo), H.265 ou AV1 (arquivos menores)
-  Resolução  720p, 1080p, 1440p (padrão; no YouTube 1440p ganha mais bitrate) ou 2160p (4K; arquivo ~2x maior)
+  Resolução  1080p, 1440p (padrão; no YouTube 1440p ganha mais bitrate) ou 2160p (4K; arquivo ~2x maior)
   Formato    MP4 (padrão), MKV ou MOV (AV1 não funciona em MOV)
   Salvar em  pasta onde o vídeo é gravado
   Encoder    Automático usa a placa de vídeo (NVIDIA, Intel, AMD ou Apple) e,

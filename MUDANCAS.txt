@@ -1,3 +1,7 @@
+v0.5.1
+- Corrigido no Mac: com QTGMC ou NNEDI, DVD de gravador de mesa saía com as cores trocadas e a imagem embaralhada. Converta de novo os que saíram assim.
+- A resolução 720p saiu: no YouTube ela fica com qualidade ruim. Quem usava 720p passa para 1080p.
+
 v0.5.0
 - QTGMC: novo modo de desentrelaçar, com 11 presets (de Draft a Placebo). O BWDIF de sempre continua sendo o padrão.
 - Upscale NNEDI até a resolução escolhida, com opção de quadro 16:9 (barras ou corte), sem esticar.

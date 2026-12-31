@@ -17,8 +17,12 @@ J=$(sysctl -n hw.ncpu)
 get() { curl -fsSL "$1" | tar x${2:-J}; }
 
 get https://download.videolan.org/pub/videolan/libdvdread/6.1.3/libdvdread-6.1.3.tar.bz2 j
+# os avisos das duas saem no stdout, que é por onde passa o vídeo: em disco de gravador de mesa caíam no meio da imagem
+stderr_only() { perl -i -pe 's/stderr : stdout/stderr : stderr/' "$1"; ! grep -q "stdout" "$1"; }
+stderr_only libdvdread-6.1.3/src/logger.c
 (cd libdvdread-6.1.3 && ./configure ${HOSTARG[@]+"${HOSTARG[@]}"} --prefix="$P" --disable-shared --enable-static && make -j"$J" install)
 get https://download.videolan.org/pub/videolan/libdvdnav/6.1.1/libdvdnav-6.1.1.tar.bz2 j
+stderr_only libdvdnav-6.1.1/src/logger.c
 (cd libdvdnav-6.1.1 && ./configure ${HOSTARG[@]+"${HOSTARG[@]}"} --prefix="$P" --disable-shared --enable-static && make -j"$J" install)
 
 git clone -q --depth 1 -b stable https://code.videolan.org/videolan/x264.git

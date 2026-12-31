@@ -19,9 +19,9 @@ const FORMATS: [&str; 3] = ["MP4", "MKV", "MOV"];
 static FMT: AtomicUsize = AtomicUsize::new(0);
 
 /// (altura, bitrate que o YouTube recomenda pra 60fps em Mbps)
-const RESOLUTIONS: [(u32, f64); 4] = [(720, 7.5), (1080, 12.0), (1440, 24.0), (2160, 53.0)];
+const RESOLUTIONS: [(u32, f64); 3] = [(1080, 12.0), (1440, 24.0), (2160, 53.0)];
 /// Resolução escolhida na janela (índice em RESOLUTIONS); padrão 1440p.
-static RES: AtomicUsize = AtomicUsize::new(2);
+static RES: AtomicUsize = AtomicUsize::new(1);
 
 /// Escala pra altura `h` respeitando o DAR do DVD (1440: 4:3 → 1920, 16:9 → 2560) e fixa 59,94fps.
 fn scale(h: u32) -> String {
@@ -922,6 +922,9 @@ fn convert(input: &Path, title: u32, whole: f64, kind: Kind, span: Span, duratio
     result
 }
 
+/// Aviso inofensivo da libdvdread que disco de gravador de mesa repete a cada meio segundo: esconderia o erro de verdade no log.
+const DISC_NOISE: &str = "libdvdread: CHECK_VALUE";
+
 /// Roda os processos ligados um no outro e acompanha o progresso do último (o ffmpeg que grava).
 fn run_chain(cmds: Vec<Command>, duration: f64, title: &str, job: &Job, state: &Mutex<State>, cancel: &AtomicBool) -> Result<(), String> {
     cmds.iter().for_each(|c| log(state, &format!("$ {c:?}")));
@@ -931,7 +934,7 @@ fn run_chain(cmds: Vec<Command>, duration: f64, title: &str, job: &Job, state: &
     let mut said: Vec<String> = Vec::new();
     std::thread::scope(|sc| {
         // avisos/erros vão pro log na hora
-        let readers: Vec<_> = errs.into_iter().map(|e| sc.spawn(|| BufReader::new(e).lines().map_while(Result::ok).inspect(|l| log(state, l)).collect::<Vec<_>>())).collect();
+        let readers: Vec<_> = errs.into_iter().map(|e| sc.spawn(|| BufReader::new(e).lines().map_while(Result::ok).filter(|l| !l.starts_with(DISC_NOISE)).inspect(|l| log(state, l)).collect::<Vec<_>>())).collect();
         let (mut frame, mut fps, mut speed, mut p, mut bytes) = (String::new(), String::new(), String::new(), 0.0, 0.0);
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
             if cancel.load(Ordering::SeqCst) {
@@ -1001,7 +1004,7 @@ fn settings_text() -> String {
     let logo = wm.path.as_ref().map(|d| d.display().to_string()).unwrap_or_default();
     format!(
         "{}\n{}\n{}\n{}\n{dest}\n{logo}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
-        i(&CODEC), i(&RES), i(&FMT), ENC_CHOICE.lock().unwrap(), wm.size, wm.opacity, wm.x, wm.y, u8::from(wm.on), u8::from(DEBLOCK.load(Ordering::SeqCst)),
+        i(&CODEC), i(&RES) + 1, i(&FMT), ENC_CHOICE.lock().unwrap(), wm.size, wm.opacity, wm.x, wm.y, u8::from(wm.on), u8::from(DEBLOCK.load(Ordering::SeqCst)),
         i(&motor::MODE), i(&motor::PRESET), i(&motor::BACKEND), u8::from(motor::FIX.load(Ordering::SeqCst)), u8::from(motor::NNEDI.load(Ordering::SeqCst)), i(&motor::FRAME), env!("CARGO_PKG_VERSION")
     )
 }
@@ -1009,8 +1012,9 @@ fn settings_text() -> String {
 /// Aplica um arquivo de configuração; linha inválida (arquivo antigo/editado) mantém o padrão.
 fn apply_settings(text: &str) {
     let mut l = text.lines();
-    for (atomic, len) in [(&CODEC, CODECS.len()), (&RES, RESOLUTIONS.len()), (&FMT, FORMATS.len())] {
-        if let Some(v) = l.next().and_then(|v| v.parse().ok()).filter(|v| *v < len) {
+    // resolução: no arquivo, 0 era o 720p, que saiu na v0.5.1 (quem usava vai pro 1080p)
+    for (atomic, len, removed) in [(&CODEC, CODECS.len(), 0), (&RES, RESOLUTIONS.len(), 1), (&FMT, FORMATS.len(), 0)] {
+        if let Some(v) = l.next().and_then(|v| v.parse::<usize>().ok()).map(|v| v.saturating_sub(removed)).filter(|v| *v < len) {
             atomic.store(v, Ordering::SeqCst);
         }
     }
@@ -1823,7 +1827,7 @@ mod tests {
         CODEC.store(std::env::var("CODEC").map_or(0, |c| c.parse().unwrap()), Ordering::SeqCst);
         *ENC_CHOICE.lock().unwrap() = std::env::var("ENC").map_or("Automático", |e| e.leak());
         FMT.store(std::env::var("FMT").map_or(0, |c| c.parse().unwrap()), Ordering::SeqCst);
-        RES.store(std::env::var("RES").map_or(2, |c| c.parse().unwrap()), Ordering::SeqCst);
+        RES.store(std::env::var("RES").map_or(1, |c| c.parse().unwrap()), Ordering::SeqCst);
         DEBLOCK.store(std::env::var("DEBLOCK").is_ok(), Ordering::SeqCst);
         let on = |k: &str, a: &AtomicUsize| a.store(std::env::var(k).map_or(a.load(Ordering::SeqCst), |c| c.parse().unwrap()), Ordering::SeqCst);
         on("MODE", &motor::MODE);
@@ -1876,7 +1880,7 @@ mod tests {
     fn settings_roundtrip() {
         let tmp = std::env::temp_dir().display().to_string();
         let logo = std::env::current_exe().unwrap().display().to_string(); // qualquer arquivo que exista
-        let base = format!("1\n0\n2\nCPU\n{tmp}\n{logo}\n0.2\n0.5\n0\n1\n");
+        let base = format!("1\n1\n2\nCPU\n{tmp}\n{logo}\n0.2\n0.5\n0\n1\n");
         let v = env!("CARGO_PKG_VERSION");
         apply_settings(&format!("{base}0\n1\n1\n10\n2\n0\n1\n2\n"));
         assert_eq!(settings_text(), format!("{base}0\n1\n1\n10\n2\n0\n1\n2\n{v}\n")); // logo desligado mas guardado, deblock, QTGMC Placebo na placa…
@@ -1888,7 +1892,12 @@ mod tests {
         assert!(settings_text().ends_with(&format!("\n1\n0\n0\n7\n0\n1\n0\n0\n{v}\n")));
         // inválidos mantêm o padrão
         apply_settings("9\nlixo\n1\nPlacaInexistente\n/pasta/que/nao/existe\n/logo/sumiu.png\n7\n0\n-1\nx\n0\n0\n5\n11\nx\n?\n?\n9\n");
-        assert_eq!(settings_text(), format!("1\n0\n1\nCPU\n\n\n0.2\n0.5\n0\n1\n0\n0\n0\n7\n0\n1\n0\n0\n{v}\n"));
+        assert_eq!(settings_text(), format!("1\n1\n1\nCPU\n\n\n0.2\n0.5\n0\n1\n0\n0\n0\n7\n0\n1\n0\n0\n{v}\n"));
+        // arquivo de quem usava a v0.5.0: 720p vira 1080p, as outras continuam as mesmas
+        for (saved, height) in [(0, 1080), (1, 1080), (2, 1440), (3, 2160)] {
+            apply_settings(&format!("0\n{saved}\n0\nAutomático\n"));
+            assert_eq!(RESOLUTIONS[RES.load(Ordering::SeqCst)].0, height);
+        }
         apply_settings("0\n2\n0\nAutomático\n");
     }
 
