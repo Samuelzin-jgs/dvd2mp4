@@ -24,9 +24,25 @@ const RESOLUTIONS: [(u32, f64); 3] = [(1080, 12.0), (1440, 24.0), (2160, 53.0)];
 /// Resolução escolhida na janela (índice em RESOLUTIONS); padrão 1440p.
 static RES: AtomicUsize = AtomicUsize::new(1);
 
-/// Escala pra altura `h` respeitando o DAR do DVD (1440: 4:3 → 1920, 16:9 → 2560) e fixa 59,94fps.
+/// Proporção da imagem: a anotada no disco, ou forçada quando ele está marcado errado (gravação larga que aparece espremida em 4:3).
+const ASPECTS: [&str; 3] = ["Automática", "4:3", "16:9"];
+/// Proporção escolhida na aba MP4 (índice em ASPECTS). É de cada disco: não fica salva.
+static ASPECT: AtomicUsize = AtomicUsize::new(0);
+
+/// A proporção numa conta do ffmpeg.
+fn dar() -> &'static str {
+    ["dar", "4/3", "16/9"][ASPECT.load(Ordering::SeqCst)]
+}
+
+/// Cópia sem recomprimir: só muda a proporção anotada no arquivo.
+fn aspect_args(aspect: usize) -> Vec<&'static str> {
+    if aspect == 0 { vec![] } else { vec!["-aspect:v", ASPECTS[aspect]] }
+}
+
+/// Escala pra altura `h` respeitando a proporção (1440: 4:3 → 1920, 16:9 → 2560) e fixa 59,94fps.
 fn scale(h: u32) -> String {
-    format!("scale='trunc({h}*dar/2)*2':{h}:flags=lanczos,setsar=1,fps=60000/1001")
+    let dar = dar();
+    format!("scale='trunc({h}*{dar}/2)*2':{h}:flags=lanczos,setsar=1,fps=60000/1001")
 }
 
 const BWDIF: &str = "bwdif=mode=send_field:deint=all";
@@ -37,7 +53,7 @@ static DEBLOCK: AtomicBool = AtomicBool::new(false);
 /// pro encoder. Vulkan serve pra qualquer placa e devolve os quadros pra CPU antes do encoder.
 /// (nome, args antes do -i, filtro completo, quadros terminam em CUDA)
 fn gpu_deint(enc: &str, h: u32, tail: &str) -> Vec<(&'static str, &'static [&'static str], String, bool)> {
-    let w = format!("w='trunc({h}*dar/2)*2':h={h}");
+    let w = format!("w='trunc({h}*{}/2)*2':h={h}", dar());
     let mut v = Vec::new();
     if enc == "NVIDIA" {
         let f = format!("hwupload_cuda,bwdif_cuda=mode=send_field:deint=all,scale_cuda={w}:interp_algo=lanczos,setsar=1,fps=60000/1001");
@@ -744,7 +760,7 @@ fn copy_span(input: &Path, title: u32, span: Span, out: &Path, label: &str, job:
     set(state, format!("Copiando {label} sem reconverter…"), job.done / job.total);
     let mut cmd = tool("ffmpeg");
     cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"]).args(src_args(input, title)).args(span.args(0.0)).arg("-i").arg(input);
-    cmd.args(["-map", "0:v:0", "-map", "0:a:0?", "-c", "copy"]).arg(out);
+    cmd.args(["-map", "0:v:0", "-map", "0:a:0?", "-c", "copy"]).args(aspect_args(ASPECT.load(Ordering::SeqCst))).arg(out);
     log(state, &format!("$ {cmd:?}"));
     let r = cmd.output().map_err(|e| e.to_string())?;
     let err = String::from_utf8_lossy(&r.stderr);
@@ -794,7 +810,7 @@ fn convert(input: &Path, title: u32, whole: f64, kind: Kind, span: Span, duratio
     log(state, &format!("Encoder: {} {enc}", CODECS[codec]));
     let (height, yt_mbps) = RESOLUTIONS[RES.load(Ordering::SeqCst)];
     let mut enc_args = scale_rates(enc_args, yt_mbps);
-    log(state, &format!("Resolução: {height}p"));
+    log(state, &format!("Resolução: {height}p, proporção: {}", ASPECTS[ASPECT.load(Ordering::SeqCst)]));
     let plan = if motor::MODE.load(Ordering::SeqCst) == 1 || motor::NNEDI.load(Ordering::SeqCst) {
         let info = motor::video_info(input, title).ok_or("Não consegui ler o vídeo desse título.")?;
         motor::plan(&info, &kind, height).map(|p| (p, info))
@@ -1092,7 +1108,7 @@ fn svg_to_png(svg: &Path, png: &Path) -> Option<()> {
 
 /// Quadro do DVD (ou um fundo cinza, sem DVD) na altura do preview, em PNG.
 fn preview_base(src: &Option<(PathBuf, u32, f64)>) -> Option<Vec<u8>> {
-    let vf = format!("bwdif=deint=interlaced,scale='trunc({PREVIEW_H}*dar/2)*2':{PREVIEW_H},setsar=1");
+    let vf = format!("bwdif=deint=interlaced,scale='trunc({PREVIEW_H}*{}/2)*2':{PREVIEW_H},setsar=1", dar());
     let grab = |args: Vec<String>| {
         let out = tool("ffmpeg").args(["-v", "error", "-nostdin"]).args(&args).args(["-frames:v", "1", "-vf", &vf, "-f", "image2pipe", "-c:v", "png", "-"]).output().ok()?;
         Some(out.stdout).filter(|b| !b.is_empty())
@@ -1342,9 +1358,19 @@ fn changes_window(text: &str) {
     ok.set_callback(move |_| win.hide());
 }
 
+/// A caixa "Proporção", igual nas duas abas.
+fn aspect_choice(x: i32, y: i32, w: i32) -> Choice {
+    let mut c = Choice::new(x, y, w, 30, "Proporção:");
+    c.add_choice(&ASPECTS.join("|"));
+    c.set_value(0);
+    c.set_tooltip("Automática usa a anotada no DVD. Se a imagem larga aparece espremida em 4:3, escolha 16:9. Volta para Automática quando você abre outro DVD.");
+    theme::choice_style(&mut c);
+    c
+}
+
 /// Coluna da direita: motor de desentrelaçamento, correção, upscale e cortes. Devolve (o que trava durante a conversão, botão do preview, texto dos trechos).
-fn side_panel() -> (fltk::group::Group, Button, Frame) {
-    let mut g = fltk::group::Group::new(520, 12, 260, 344, None);
+fn side_panel() -> (fltk::group::Group, Button, Frame, Choice) {
+    let mut g = fltk::group::Group::new(520, 12, 260, 384, None);
     g.set_frame(FrameType::RFlatBox);
     g.set_color(theme::group());
     let mut head = Frame::new(532, 18, 236, 24, "Desentrelaçar com");
@@ -1379,6 +1405,8 @@ fn side_panel() -> (fltk::group::Group, Button, Frame) {
     info.set_label_size(13);
     info.set_label_color(theme::weak());
     info.set_align(Align::Inside | Align::Wrap | Align::Center);
+    let mut aspect = aspect_choice(628, 356, 140);
+    aspect.set_callback(|c| ASPECT.store(c.value().max(0) as usize, Ordering::SeqCst));
     g.end();
     theme::check_style(&mut fix);
     theme::check_style(&mut nnedi);
@@ -1437,7 +1465,7 @@ fn side_panel() -> (fltk::group::Group, Button, Frame) {
             save_settings();
         });
     }
-    (g, cuts, info)
+    (g, cuts, info, aspect)
 }
 
 fn save_label(b: &mut Button) {
@@ -1559,7 +1587,7 @@ fn main() {
     for b in [&mut iso, &mut dir, &mut drive, &mut savebtn, &mut wmbtn, &mut cancel, &mut open, &mut logbtn] {
         theme::button_style(b);
     }
-    let (mut side, mut cutbtn, mut cutinfo) = side_panel();
+    let (mut side, mut cutbtn, mut cutinfo, aspect) = side_panel();
     let mut logbuf = TextBuffer::default();
     let mut logview = TextDisplay::new(20, 500, WIDTH - 40, 250, "");
     logview.set_buffer(logbuf.clone());
@@ -1590,14 +1618,18 @@ fn main() {
         drive.hide();
     }
     let pick = {
-        let (sel, mut d, st) = (selected.clone(), drop.clone(), shared.0.clone());
+        let (sel, mut d, st, mut aspect) = (selected.clone(), drop.clone(), shared.0.clone(), aspect.clone());
         move |p: PathBuf| {
             let mut s = st.lock().unwrap();
             if s.running {
                 return; // arrastar outro DVD no meio da conversão não troca nada
             }
             d.set_label(&format!("✔ {}\n\nescolha as opções e clique em Iniciar", p.display()));
-            *sel.borrow_mut() = Some(p.clone());
+            // a proporção forçada era do disco anterior (escolhida antes de abrir o primeiro, vale pra ele)
+            if sel.replace(Some(p.clone())).is_some_and(|old| old != p) {
+                aspect.set_value(0);
+                ASPECT.store(0, Ordering::SeqCst);
+            }
             s.titles = None;
             s.msg = "Lendo os títulos do DVD…".into();
             let st = st.clone();
@@ -1874,6 +1906,7 @@ mod tests {
         on("PRESET", &motor::PRESET);
         on("BACKEND", &motor::BACKEND);
         on("FRAME", &motor::FRAME);
+        on("ASPECT", &ASPECT);
         motor::NNEDI.store(std::env::var("NNEDI").is_ok(), Ordering::SeqCst);
         motor::FIX.store(std::env::var("NOFIX").is_err(), Ordering::SeqCst);
         let dvd = std::env::var("DVD").unwrap();

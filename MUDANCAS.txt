@@ -1,3 +1,7 @@
+v0.7.0
+- Nova opção "Proporção" nas duas abas: Automática, 4:3 ou 16:9. Serve para DVD em que a imagem larga aparece espremida em 4:3: escolha 16:9 e ela volta ao normal.
+- No MKV a cópia continua sem recomprimir: muda só a proporção anotada no arquivo.
+
 v0.6.0
 - Nova aba "Remuxar em MKV": copia os títulos da ISO do DVD para MKV sem recomprimir, com todos os áudios, legendas e capítulos.
 - Ela serve só para guardar ou transferir o arquivo. Não é recomendada para o YouTube: para subir vídeo, continue usando a aba "Converter (MP4)".

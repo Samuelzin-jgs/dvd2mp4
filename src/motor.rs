@@ -74,7 +74,7 @@ fn json(text: &str, key: &str) -> Option<String> {
 pub struct Info {
     pub w: u32,
     pub h: u32,
-    pub dar: f64,
+    dar: f64,
     pub fps: (u32, u32),
     pub mpeg2: bool,
 }
@@ -94,6 +94,13 @@ pub fn parse_info(log: &str) -> Option<Info> {
     let n = fps.ceil() as u32;
     let fps = if fps.fract() == 0.0 { (n, 1) } else if (fps - n as f64 / 1.001).abs() < 0.01 { (n * 1000, 1001) } else { ((fps * 1000.0).round() as u32, 1000) };
     Some(Info { w, h, dar: dar.unwrap_or(w as f64 / h as f64), fps, mpeg2: line.contains("mpeg2video") })
+}
+
+impl Info {
+    /// Proporção da imagem: a escolhida na janela ou, no automático, a do disco.
+    pub fn dar(&self) -> f64 {
+        [self.dar, 4.0 / 3.0, 16.0 / 9.0][ASPECT.load(Ordering::SeqCst)]
+    }
 }
 
 pub fn video_info(input: &Path, title: u32) -> Option<Info> {
@@ -144,7 +151,7 @@ pub fn plan(info: &Info, kind: &Kind, height: u32) -> Option<Plan> {
     } else {
         ("prog", format!("{},", kind.filter), (24000, 1001))
     };
-    let (w, bars, crop) = frame(height, info.dar, if nnedi { FRAME.load(Ordering::SeqCst) } else { 0 });
+    let (w, bars, crop) = frame(height, info.dar(), if nnedi { FRAME.load(Ordering::SeqCst) } else { 0 });
     Some(Plan {
         campo,
         // depois do BWDIF não dá mais pra corrigir campo por campo

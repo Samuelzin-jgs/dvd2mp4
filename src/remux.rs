@@ -31,7 +31,7 @@ fn source(c: &mut Command, input: &Path, n: u32) {
 }
 
 /// Copia um título. `tick` recebe de 0 a 1 e devolve true pra cancelar. Ok(avisos de leitura do disco).
-fn remux(input: &Path, n: u32, out: &Path, tick: &mut dyn FnMut(f64) -> bool) -> Result<Vec<String>, String> {
+fn remux(input: &Path, n: u32, aspect: usize, out: &Path, tick: &mut dyn FnMut(f64) -> bool) -> Result<Vec<String>, String> {
     let fail = |why: &str| format!("Não consegui copiar o título {n}:\n{why}");
     let mut c = tool("dvd2mkv");
     c.args(["-hide_banner", "-nostdin"]);
@@ -43,7 +43,7 @@ fn remux(input: &Path, n: u32, out: &Path, tick: &mut dyn FnMut(f64) -> bool) ->
     // preindex lê o título antes: capítulos no lugar certo e duração de verdade (a anotada no disco pode mentir)
     c.args(["-hide_banner", "-nostdin", "-loglevel", "level+info", "-nostats", "-stats_period", "0.2", "-progress", "pipe:1", "-preindex", "1"]);
     source(&mut c, input, n);
-    c.args(["-map", "0", "-c:v", "copy", "-c:s", "copy"]);
+    c.args(["-map", "0", "-c:v", "copy", "-c:s", "copy"]).args(aspect_args(aspect));
     for (i, codec) in t.audio.iter().enumerate() {
         c.args([&format!("-c:a:{i}"), *codec]);
     }
@@ -108,6 +108,7 @@ pub struct Tab {
     drop: Frame,
     pick: Button,
     save: Button,
+    aspect: Choice,
     list: CheckBrowser,
     bar: Progress,
     status: Frame,
@@ -135,7 +136,8 @@ impl Tab {
         drop.set_label_size(17);
         drop.set_align(Align::Inside | Align::Wrap | Align::Center);
         let pick = Button::new(20, 160, 150, 36, "📀 Abrir ISO…");
-        let save = Button::new(180, 160, WIDTH - 200, 36, "");
+        let save = Button::new(180, 160, WIDTH - 420, 36, "");
+        let aspect = aspect_choice(WIDTH - 140, 163, 120);
         let mut list = CheckBrowser::new(20, 207, WIDTH - 40, 153, None);
         list.set_frame(FrameType::RFlatBox);
         list.set_text_size(16);
@@ -151,7 +153,7 @@ impl Tab {
         let stop = Button::new(20, 456, 120, 30, "Cancelar");
         let folder = Button::new(150, 456, 200, 30, "Abrir pasta do vídeo");
         group.end();
-        let mut t = Tab { group, drop, pick, save, list, bar, status, go, stop, folder, work: Default::default(), cancel: Default::default(), job: Default::default(), shown: Default::default() };
+        let mut t = Tab { group, drop, pick, save, aspect, list, bar, status, go, stop, folder, work: Default::default(), cancel: Default::default(), job: Default::default(), shown: Default::default() };
         t.work.lock().unwrap().msg = t.status.label();
         for b in [&mut t.pick, &mut t.save, &mut t.stop, &mut t.folder] {
             theme::button_style(b);
@@ -194,6 +196,10 @@ impl Tab {
             w.msg = "Esta aba copia um DVD: escolha a ISO dele.".into();
             return app::awake();
         }
+        // a proporção forçada era do disco anterior
+        if w.input.as_ref().is_some_and(|old| *old != input) {
+            self.aspect.clone().set_value(0);
+        }
         *w = Work { input: Some(input.clone()), busy: true, msg: "Lendo os títulos do DVD…".into(), ..Default::default() };
         let work = self.work.clone();
         std::thread::spawn(move || {
@@ -223,8 +229,9 @@ impl Tab {
         (w.busy, w.copying, w.progress) = (true, true, 0.0);
         w.saved.clear();
         self.cancel.store(false, Ordering::SeqCst);
+        let aspect = self.aspect.value().max(0) as usize;
         let (work, cancel, dest) = (self.work.clone(), self.cancel.clone(), OUT_DIR.lock().unwrap().clone());
-        *self.job.lock().unwrap() = Some(std::thread::spawn(move || copy_all(&input, &picked, single, dest.as_deref(), &work, &cancel)));
+        *self.job.lock().unwrap() = Some(std::thread::spawn(move || copy_all(&input, &picked, single, aspect, dest.as_deref(), &work, &cancel)));
     }
 
     /// Espelha o trabalho nos widgets; chamado a cada volta da janela.
@@ -249,6 +256,7 @@ impl Tab {
         for b in [&mut self.pick, &mut self.save] {
             if w.busy { b.deactivate() } else { b.activate() }
         }
+        if w.busy { self.aspect.deactivate() } else { self.aspect.activate() }
         if w.busy || w.titles.is_empty() { self.go.deactivate(); self.list.deactivate() } else { self.go.activate(); self.list.activate() }
         if w.copying { self.stop.show(); self.go.hide() } else { self.stop.hide(); self.go.show() }
         if w.copying || w.progress > 0.0 { self.bar.show() } else { self.bar.hide() }
@@ -264,7 +272,7 @@ impl Tab {
     }
 }
 
-fn copy_all(input: &Path, picked: &[(u32, f64)], single: bool, dest: Option<&Path>, work: &Mutex<Work>, cancel: &AtomicBool) {
+fn copy_all(input: &Path, picked: &[(u32, f64)], single: bool, aspect: usize, dest: Option<&Path>, work: &Mutex<Work>, cancel: &AtomicBool) {
     let total: f64 = picked.iter().map(|t| t.1).sum();
     let (mut before, mut saved, mut warnings, mut failed) = (0.0, Vec::new(), Vec::new(), None);
     for &(n, secs) in picked {
@@ -277,7 +285,7 @@ fn copy_all(input: &Path, picked: &[(u32, f64)], single: bool, dest: Option<&Pat
             cancel.load(Ordering::SeqCst)
         };
         say(0.0);
-        match remux(input, n, &out, &mut |p| say(p)) {
+        match remux(input, n, aspect, &out, &mut |p| say(p)) {
             Ok(w) => (saved.push(out), warnings.extend(w)),
             Err(e) => { failed = Some(e); break }
         };
@@ -311,7 +319,7 @@ mod tests {
         assert_eq!(parse_title("Error opening input"), None);
     }
 
-    /// Cópia real (o dvd2mkv tem que estar no PATH): DVD=… OUT=pasta [CANCEL=0.3] cargo test --release real_copy -- --ignored --nocapture
+    /// Cópia real (o dvd2mkv tem que estar no PATH): DVD=… OUT=pasta [CANCEL=0.3] [ASPECT=0|1|2] cargo test --release real_copy -- --ignored --nocapture
     #[test]
     #[ignore]
     fn real_copy() {
@@ -321,7 +329,8 @@ mod tests {
         for (n, secs) in list_titles(&input) {
             let p = output_path(&input, &format!(" - título {n}"), "mkv", Some(&out));
             let mut last = 0.0;
-            let r = remux(&input, n, &p, &mut |x| { assert!(x >= last); last = x; x >= stop });
+            let aspect = std::env::var("ASPECT").map_or(0, |v| v.parse().unwrap());
+            let r = remux(&input, n, aspect, &p, &mut |x| { assert!(x >= last); last = x; x >= stop });
             println!("título {n} {secs} {r:?} até {last:.3}, existe {}", p.exists());
         }
     }

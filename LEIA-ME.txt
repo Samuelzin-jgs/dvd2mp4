@@ -22,6 +22,8 @@ Coluna da direita:
                     a placa só entra se der o mesmo resultado da CPU
   Corrigir erros    refaz blocos corrompidos, quadros repetidos e campos trocados (com QTGMC ou NNEDI)
   Upscale NNEDI     amplia até a resolução escolhida com contornos mais lisos; Quadro põe barras ou corta para 16:9
+  Proporção         Automática usa a anotada no DVD; 16:9 conserta imagem larga que aparece espremida em 4:3 (e 4:3, o contrário).
+                    Volta para Automática ao abrir outro DVD. No MKV, muda só a anotação, sem recomprimir
   Preview e cortes  mostra o original ou o resultado e marca os trechos que vão para o vídeo final
 QTGMC e NNEDI vêm dentro do app. No Mac eles precisam do macOS 15 ou mais novo; o BWDIF funciona a partir do 11.
 

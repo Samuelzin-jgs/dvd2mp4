@@ -66,17 +66,19 @@ struct Desk {
     info: Option<(motor::Info, Kind)>,
 }
 
-/// Tudo que muda a imagem processada; mudou, o cache antigo não serve.
+const ORIGINAL: &str = "original";
+
+/// Tudo que muda a imagem; mudou, o cache antigo não serve.
 fn options_key(processed: bool) -> String {
     if !processed {
-        return "original".into();
+        return format!("{ORIGINAL}{}", ASPECT.load(Ordering::SeqCst));
     }
     let i = |a: &AtomicUsize| a.load(Ordering::SeqCst);
     let b = |a: &AtomicBool| a.load(Ordering::SeqCst);
     let deint = if i(&motor::MODE) == 1 { format!("qtgmc{}", i(&motor::PRESET)) } else { "bwdif".into() };
     let nnedi = if b(&motor::NNEDI) { format!("nnedi{}q{}", i(&RES), i(&motor::FRAME)) } else { String::new() };
     let engine = if i(&motor::MODE) == 1 || b(&motor::NNEDI) { format!("b{}c{}", i(&motor::BACKEND), b(&motor::FIX)) } else { String::new() };
-    format!("{deint}-{nnedi}-{engine}-d{}", b(&DEBLOCK))
+    format!("{deint}-{nnedi}-{engine}-d{}a{}", b(&DEBLOCK), i(&ASPECT))
 }
 
 fn fps_of(info: &motor::Info) -> f64 {
@@ -105,12 +107,12 @@ fn chunk_commands(src: &Source, key: &str, n: usize, info: &motor::Info, kind: &
         out(&mut c, vf);
         vec![c]
     };
-    if key == "original" {
-        let (w, h) = fit(info.dar);
+    if key.starts_with(ORIGINAL) {
+        let (w, h) = fit(info.dar());
         return Ok((direct(format!("fps={}/{}:start_time=0,scale={w}:{h}:flags=bilinear", info.fps.0, info.fps.1)), (w, h)));
     }
     let Some(p): Option<Plan> = motor::plan(info, kind, RESOLUTIONS[RES.load(Ordering::SeqCst)].0) else {
-        let (w, h) = fit(info.dar);
+        let (w, h) = fit(info.dar());
         let deblock = if DEBLOCK.load(Ordering::SeqCst) { "deblock," } else { "" };
         return Ok((direct(format!("{},{deblock}scale={w}:{h}:flags=bicubic", kind.filter)), (w, h)));
     };
@@ -170,12 +172,12 @@ fn workshop(src: Source, desk: Arc<Mutex<Desk>>, state: Arc<Mutex<State>>, dir: 
             (n..(n + 3).min(chunks)).map(|i| (key.clone(), i)).find(|j| !d.done.contains_key(j) && failed.as_ref() != Some(j))
         };
         let known = *kind.lock().unwrap();
-        let Some((key, n)) = job.filter(|j| j.0 == "original" || known.is_some()) else {
+        let Some((key, n)) = job.filter(|j| j.0.starts_with(ORIGINAL) || known.is_some()) else {
             std::thread::sleep(std::time::Duration::from_millis(15));
             continue;
         };
         if key != last_key {
-            say(&if key == "original" { "original, só decodificação (sem desentrelaçar, corrigir ou ampliar)".into() } else { format!("processado ({key})") });
+            say(&if key.starts_with(ORIGINAL) { "original, só decodificação (sem desentrelaçar, corrigir ou ampliar)".into() } else { format!("processado ({key})") });
             last_key = key.clone();
         }
         let stale = || desk.lock().unwrap().want.as_ref().is_none_or(|(k, w)| *k != key || n < *w || n >= w + 3);
