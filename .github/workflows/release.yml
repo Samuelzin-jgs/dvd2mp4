@@ -17,8 +17,18 @@ jobs:
     steps:
       - run: gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --draft --title "$GITHUB_REF_NAME" --notes ""
 
+  # o dvd2mkv.exe (aba MKV) sai do Linux: libdvdread e ffmpeg compilam cruzado sem precisar do MSYS
+  dvd2mkv-windows:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64 pkg-config
+      - run: TARGET=windows ci/dvd2mkv.sh out
+      - uses: actions/upload-artifact@v4
+        with: { name: dvd2mkv-windows, path: out/dvd2mkv.exe }
+
   build:
-    needs: rascunho
+    needs: [rascunho, dvd2mkv-windows]
     # rascunho é pulado quando roda à mão (teste sem publicar); a build roda mesmo assim
     if: ${{ !failure() && !cancelled() }}
     timeout-minutes: 90 # nada fica horas travado (ex.: brew compilando dependência do zero)
@@ -81,6 +91,18 @@ jobs:
           [ "$RUNNER_OS" = macOS ] && need="$need h264_videotoolbox hevc_videotoolbox"
           for e in $need; do grep -q " $e " ../enc.txt || { echo "ffmpeg sem $e"; exit 1; }; done
 
+      # Windows ARM roda o x86 na emulação, como o motor
+      - if: runner.os == 'Windows'
+        uses: actions/download-artifact@v4
+        with: { name: dvd2mkv-windows, path: pkg }
+      - name: dvd2mkv (aba MKV)
+        run: |
+          # com o ffmpeg do Mac vindo do cache, o pkg-config ainda não foi instalado
+          [ "$RUNNER_OS" != macOS ] || command -v pkg-config || brew install pkg-config
+          [ "$RUNNER_OS" = Windows ] || ARCH="${{ matrix.cross }}" ci/dvd2mkv.sh pkg
+          if [ -n "${{ matrix.cross }}" ]; then file pkg/dvd2mkv | grep arm64; exit 0; fi
+          ./pkg/dvd2mkv -hide_banner -h demuxer=dvdvideo > demux2.txt; grep -q title demux2.txt
+
       - uses: astral-sh/setup-uv@v6
         with: { enable-cache: false }
       - name: motor do QTGMC/NNEDI
@@ -94,7 +116,7 @@ jobs:
           # Windows: exe portátil único, com o ffmpeg e o motor dentro
           if [ "$RUNNER_OS" = Windows ]; then
             mkdir -p tgz && mv motor-pronto tgz/motor && tar -czf motor.tgz -C tgz motor
-            export DVD2MP4_FFMPEG="$PWD/pkg/ffmpeg.exe" DVD2MP4_MOTOR_TGZ="$PWD/motor.tgz" F="--features embed-ffmpeg"
+            export DVD2MP4_FFMPEG="$PWD/pkg/ffmpeg.exe" DVD2MP4_DVD2MKV="$PWD/pkg/dvd2mkv.exe" DVD2MP4_MOTOR_TGZ="$PWD/motor.tgz" F="--features embed-ffmpeg"
           fi
           cargo build --release --target ${{ matrix.target }} $F
 
@@ -109,7 +131,7 @@ jobs:
           elif [ "$RUNNER_OS" = Linux ]; then
             # AppImage: um arquivo só, com ícone e atalho; o ffmpeg vai junto em usr/bin, ao lado do app
             out=dvd2mp4-${{ matrix.name }}.AppImage
-            mkdir -p AppDir/usr/bin && cp pkg/dvd2mp4 pkg/ffmpeg AppDir/usr/bin/ && cp -r motor-pronto AppDir/usr/bin/motor
+            mkdir -p AppDir/usr/bin && cp pkg/dvd2mp4 pkg/ffmpeg pkg/dvd2mkv AppDir/usr/bin/ && cp -r motor-pronto AppDir/usr/bin/motor
             cp ci/dvd2mp4.desktop ci/dvd2mp4.svg AppDir/
             printf '#!/bin/sh\nexec "$(dirname "$(readlink -f "$0")")/usr/bin/dvd2mp4" "$@"\n' > AppDir/AppRun && chmod +x AppDir/AppRun
             curl -fsSL -o appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-$(uname -m).AppImage
@@ -120,7 +142,7 @@ jobs:
             out=dvd2mp4-${{ matrix.name }}.dmg
             bundle="dmg/DVD para MP4.app" && app="$bundle/Contents"
             mkdir -p "$app/MacOS" "$app/Resources"
-            mv pkg/dvd2mp4 pkg/ffmpeg "$app/MacOS/"
+            mv pkg/dvd2mp4 pkg/ffmpeg pkg/dvd2mkv "$app/MacOS/"
             mv motor-pronto "$app/Resources/motor"
             # ícone e fundo já vêm em PNG no repositório: o librsvg no Mac Intel compila do zero (~1 h)
             # (gerados com rsvg-convert a partir de ci/dvd2mp4.svg e ci/dmg-fundo.svg)

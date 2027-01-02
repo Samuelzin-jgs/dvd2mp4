@@ -25,6 +25,11 @@ Coluna da direita:
   Preview e cortes  mostra o original ou o resultado e marca os trechos que vão para o vídeo final
 QTGMC e NNEDI vêm dentro do app. No Mac eles precisam do macOS 15 ou mais novo; o BWDIF funciona a partir do 11.
 
+Aba "Remuxar em MKV":
+  Copia os títulos da ISO do DVD para MKV sem recomprimir: vídeo, áudios, legendas e capítulos ficam como no disco.
+  Serve só para guardar ou transferir o arquivo. Não é recomendada para o YouTube: o vídeo continua entrelaçado e em
+  baixa resolução. Para subir vídeo, use a aba "Converter (MP4)".
+
 O tipo de gravação (entrelaçada, telecinada ou progressiva) é detectado sozinho.
 "Ver log" mostra o que está acontecendo em tempo real.
 

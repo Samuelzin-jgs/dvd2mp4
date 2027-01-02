@@ -1,3 +1,7 @@
+v0.6.0
+- Nova aba "Remuxar em MKV": copia os títulos da ISO do DVD para MKV sem recomprimir, com todos os áudios, legendas e capítulos.
+- Ela serve só para guardar ou transferir o arquivo. Não é recomendada para o YouTube: para subir vídeo, continue usando a aba "Converter (MP4)".
+
 v0.5.1
 - Corrigido no Mac: com QTGMC ou NNEDI, DVD de gravador de mesa saía com as cores trocadas e a imagem embaralhada. Converta de novo os que saíram assim.
 - A resolução 720p saiu: no YouTube ela fica com qualidade ruim. Quem usava 720p passa para 1080p.

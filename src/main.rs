@@ -10,6 +10,7 @@ use std::{cell::RefCell, rc::Rc};
 
 mod motor;
 mod preview;
+mod remux;
 mod theme;
 use motor::{Chain, Span};
 
@@ -281,7 +282,7 @@ fn dropped_path(text: &str) -> Option<PathBuf> {
 /// ffmpeg que vem junto (embutido no exe do Windows, ao lado do app nos outros); senão o do PATH.
 fn tool(name: &str) -> Command {
     #[cfg(feature = "embed-ffmpeg")]
-    let bundled = embedded_ffmpeg();
+    let bundled = if name == "dvd2mkv" { embedded(name, include_bytes!(env!("DVD2MP4_DVD2MKV"))) } else { embedded(name, include_bytes!(env!("DVD2MP4_FFMPEG"))) };
     #[cfg(not(feature = "embed-ffmpeg"))]
     let bundled = std::env::current_exe()
         .ok()
@@ -380,21 +381,20 @@ fn update(target: &Path, asset: &str, version: &str) -> Result<(), String> {
     std::process::exit(0);
 }
 
-/// exe portátil do Windows: o ffmpeg vai dentro e é extraído uma vez pra %LOCALAPPDATA%\dvd2mp4.
+/// exe portátil do Windows: os dois ffmpeg vão dentro e são extraídos uma vez pra %LOCALAPPDATA%\dvd2mp4.
 #[cfg(feature = "embed-ffmpeg")]
-fn embedded_ffmpeg() -> Option<PathBuf> {
-    const FFMPEG: &[u8] = include_bytes!(env!("DVD2MP4_FFMPEG"));
+fn embedded(name: &str, bytes: &[u8]) -> Option<PathBuf> {
     let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("dvd2mp4");
     // nome com versão+tamanho: release nova extrai o ffmpeg novo
-    let exe = dir.join(format!("ffmpeg-{}-{}.exe", env!("CARGO_PKG_VERSION"), FFMPEG.len()));
-    if std::fs::metadata(&exe).map(|m| m.len()).ok() != Some(FFMPEG.len() as u64) {
+    let exe = dir.join(format!("{name}-{}-{}.exe", env!("CARGO_PKG_VERSION"), bytes.len()));
+    if std::fs::metadata(&exe).map(|m| m.len()).ok() != Some(bytes.len() as u64) {
         std::fs::create_dir_all(&dir).ok()?;
         let tmp = exe.with_extension("tmp"); // rename atômico: nunca fica um exe pela metade
-        std::fs::write(&tmp, FFMPEG).ok()?;
+        std::fs::write(&tmp, bytes).ok()?;
         std::fs::rename(&tmp, &exe).ok()?;
         // versões antigas do ffmpeg extraído (~180 MB cada) ficariam acumulando a cada atualização
         for old in std::fs::read_dir(&dir).ok()?.flatten().map(|e| e.path()) {
-            if old != exe && old.file_name().is_some_and(|n| n.to_string_lossy().starts_with("ffmpeg-")) {
+            if old != exe && old.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&format!("{name}-"))) {
                 std::fs::remove_file(old).ok();
             }
         }
@@ -1300,6 +1300,8 @@ fn watermark_window(src: Option<(PathBuf, u32, f64)>, mainbtn: Button) {
 }
 
 const WIDTH: i32 = 800;
+/// Altura da faixa das abas, em cima de tudo.
+const TABS: i32 = 44;
 const CHANGES: &str = include_str!("../MUDANCAS.txt");
 
 /// Novidades das versões depois de `last` até a atual (sem saber a anterior: só as da atual).
@@ -1438,6 +1440,29 @@ fn side_panel() -> (fltk::group::Group, Button, Frame) {
     (g, cuts, info)
 }
 
+fn save_label(b: &mut Button) {
+    b.set_label(&match OUT_DIR.lock().unwrap().as_deref() {
+        Some(d) => format!("💾 Salvar em: {}", d.file_name().map_or(d.display().to_string(), |n| n.to_string_lossy().into())),
+        None => "💾 Salvar em: junto do DVD".into(),
+    });
+}
+
+/// A pasta vale pras duas abas; o laço da janela atualiza os botões.
+fn choose_out_dir() {
+    let mut c = dialog::NativeFileChooser::new(dialog::NativeFileChooserType::BrowseDir);
+    c.show();
+    if !c.filename().as_os_str().is_empty() {
+        *OUT_DIR.lock().unwrap() = Some(c.filename());
+        save_settings();
+        app::awake();
+    }
+}
+
+fn open_folder(dir: &Path) {
+    let opener = if cfg!(windows) { "explorer" } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    Command::new(opener).arg(dir).spawn().ok();
+}
+
 fn main() {
     let saved = config_path().and_then(|p| std::fs::read_to_string(p).ok());
     if let Some(text) = &saved {
@@ -1452,7 +1477,13 @@ fn main() {
     let shared: Shared = Default::default();
     let selected: Rc<RefCell<Option<PathBuf>>> = Default::default();
 
-    let mut win = Window::default().with_size(WIDTH, 500).with_label("DVD para MP4");
+    let mut win = Window::default().with_size(WIDTH, TABS + 500).with_label("DVD para MP4");
+    let mut tab_mp4 = Button::new(20, 8, 180, 32, "Converter (MP4)");
+    let mut tab_mkv = Button::new(208, 8, 180, 32, "Remuxar em MKV");
+    theme::button_style(&mut tab_mp4);
+    theme::button_style(&mut tab_mkv);
+    // cada aba é desenhada a partir do topo e depois desce o grupo inteiro, com o que tem dentro
+    let mut mp4 = fltk::group::Group::new(0, 0, WIDTH, 760, None);
     let mut title = Frame::new(0, 12, 520, 34, "DVD → MP4 (59,94 fps)");
     title.set_label_size(20);
     title.set_label_color(Color::White);
@@ -1490,20 +1521,8 @@ fn main() {
         save_settings();
     });
     let mut savebtn = Button::new(240, 246, 260, 30, "");
-    let save_label = |b: &mut Button| match OUT_DIR.lock().unwrap().as_deref() {
-        Some(d) => b.set_label(&format!("💾 Salvar em: {}", d.file_name().map_or(d.display().to_string(), |n| n.to_string_lossy().into()))),
-        None => b.set_label("💾 Salvar em: junto do DVD"),
-    };
     save_label(&mut savebtn);
-    savebtn.set_callback(move |b| {
-        let mut c = dialog::NativeFileChooser::new(dialog::NativeFileChooserType::BrowseDir);
-        c.show();
-        if !c.filename().as_os_str().is_empty() {
-            *OUT_DIR.lock().unwrap() = Some(c.filename());
-            save_label(b);
-            save_settings();
-        }
-    });
+    savebtn.set_callback(|_| choose_out_dir());
     let mut titlesel = Choice::new(72, 286, 428, 30, "Título:");
     titlesel.deactivate();
     titlesel.set_callback(|_| app::awake()); // o texto dos trechos muda com o título
@@ -1550,6 +1569,10 @@ fn main() {
     logview.set_text_font(Font::Courier);
     logview.set_text_size(12);
     logview.hide();
+    mp4.end();
+    mp4.set_pos(0, TABS);
+    let mut mkv = remux::Tab::new(500);
+    mkv.group.set_pos(0, TABS);
     win.end();
     win.make_resizable(false);
     win.set_icon(SvgImage::from_data(include_str!("../ci/dvd2mp4.svg")).ok());
@@ -1654,8 +1677,7 @@ fn main() {
     let st = shared.0.clone();
     open.set_callback(move |_| {
         if let Some(d) = st.lock().unwrap().output.as_deref().and_then(Path::parent) {
-            let opener = if cfg!(windows) { "explorer" } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
-            Command::new(opener).arg(d).spawn().ok();
+            open_folder(d);
         }
     });
 
@@ -1663,41 +1685,56 @@ fn main() {
     logbtn.set_callback(move |b| {
         if lv.visible() {
             lv.hide();
-            w.set_size(WIDTH, 500);
+            w.set_size(WIDTH, TABS + 500);
             b.set_label("Ver log ▾");
         } else {
-            w.set_size(WIDTH, 765);
+            w.set_size(WIDTH, TABS + 765);
             lv.show();
             b.set_label("Ocultar log ▴");
         }
     });
 
+    let show_tab = {
+        let (mut a, mut b, mut g, mut k, mut w, lv) = (tab_mp4.clone(), tab_mkv.clone(), mp4.clone(), mkv.group.clone(), win.clone(), logview.clone());
+        move |copy: bool| {
+            theme::toggle(&mut a, !copy);
+            theme::toggle(&mut b, copy);
+            if copy { g.hide(); k.show() } else { k.hide(); g.show() }
+            w.set_size(WIDTH, TABS + if !copy && lv.visible() { 765 } else { 500 });
+            w.redraw();
+        }
+    };
+    show_tab.clone()(false);
+    let mut st = show_tab.clone();
+    tab_mp4.set_callback(move |_| st(false));
+    let mut st = show_tab;
+    tab_mkv.set_callback(move |_| st(true));
+
     // "Abrir com" / dois cliques numa ISO: o arquivo chega como argumento e já fica escolhido
     if let Some(p) = std::env::args_os().nth(1).map(PathBuf::from).filter(|p| p.exists()) {
+        mkv.open(p.clone());
         pick.clone()(p);
     }
     let mut pk = pick.clone();
-    let mut d = drop.clone();
-    win.handle(move |_, ev| match ev {
-        Event::DndEnter | Event::DndDrag | Event::DndRelease => {
-            d.set_color(hover);
+    let (mut d, mut k) = (drop.clone(), mkv.clone());
+    win.handle(move |_, ev| {
+        let over = match ev {
+            Event::DndEnter | Event::DndDrag | Event::DndRelease => true,
+            Event::DndLeave | Event::Paste => false,
+            _ => return false,
+        };
+        // o que é solto vai pra aba que está na frente
+        let copy = k.group.visible();
+        if copy {
+            k.hover(over);
+        } else {
+            d.set_color(if over { hover } else { fill });
             d.redraw();
-            true
         }
-        Event::DndLeave => {
-            d.set_color(fill);
-            d.redraw();
-            true
+        if ev == Event::Paste && let Some(p) = dropped_path(&app::event_text()) {
+            if copy { k.open(p) } else { pk(p) }
         }
-        Event::Paste => {
-            d.set_color(fill);
-            d.redraw();
-            if let Some(p) = dropped_path(&app::event_text()) {
-                pk(p);
-            }
-            true
-        }
-        _ => false,
+        true
     });
 
     // o worker chama app::awake() a cada mudança; aqui só espelha o estado nos widgets
@@ -1728,6 +1765,8 @@ fn main() {
                 });
             }
         }
+        mkv.refresh();
+        save_label(&mut savebtn);
         let s = shared.0.lock().unwrap();
         // só aceita a lista da fonte escolhida agora (uma leitura antiga pode chegar atrasada)
         let fresh = s.titles.clone().filter(|(p, _)| selected.borrow().as_ref() == Some(p));
@@ -1781,6 +1820,7 @@ fn main() {
         if s.running { cancel.show(); go.hide() } else { cancel.hide(); go.show() }
         if !s.running && s.output.is_some() { open.show() } else { open.hide() }
     }
+    mkv.finish();
     preview::clean_cache();
 }
 
@@ -1912,11 +1952,13 @@ mod tests {
     #[cfg(feature = "embed-ffmpeg")]
     #[test]
     fn embedded_runs() {
-        let exe = embedded_ffmpeg().unwrap();
-        #[cfg(unix)] // o recurso é só pro Windows; aqui o teste roda no Linux
-        std::fs::set_permissions(&exe, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-        assert!(Command::new(&exe).arg("-version").output().unwrap().status.success());
-        assert_eq!(embedded_ffmpeg(), Some(exe)); // segunda vez reaproveita
+        for (name, bytes) in [("ffmpeg", include_bytes!(env!("DVD2MP4_FFMPEG")) as &[u8]), ("dvd2mkv", include_bytes!(env!("DVD2MP4_DVD2MKV")))] {
+            let exe = embedded(name, bytes).unwrap();
+            #[cfg(unix)] // o recurso é só pro Windows; aqui o teste roda no Linux
+            std::fs::set_permissions(&exe, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+            assert!(Command::new(&exe).arg("-version").output().unwrap().status.success());
+            assert_eq!(embedded(name, bytes), Some(exe)); // segunda vez reaproveita
+        }
     }
 
     #[test]

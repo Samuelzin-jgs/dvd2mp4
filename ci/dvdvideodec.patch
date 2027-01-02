@@ -1,0 +1,54 @@
+--- a/libavformat/dvdvideodec.c
++++ b/libavformat/dvdvideodec.c
+@@ -1667,14 +1667,19 @@
+         }
+     }
+ 
+-    if (!st_mapped || pkt->pts == AV_NOPTS_VALUE || pkt->dts == AV_NOPTS_VALUE)
++    if (!st_mapped)
+         goto discard;
+ 
++    /* dvd2mkv: most LPCM packets carry no timestamp; the caller continues from the previous one */
++    if (pkt->pts == AV_NOPTS_VALUE || pkt->dts == AV_NOPTS_VALUE) {
++        if (!c->play_started)
++            goto discard;
++        pkt->pts = pkt->dts = AV_NOPTS_VALUE;
++        return 0;
++    }
++
++    /* dvd2mkv: start at the very first packet, not at the first keyframe */
+     if (!c->play_started) {
+-        /* try to start at the beginning of a GOP */
+-        if (st_subdemux->codecpar->codec_type != AVMEDIA_TYPE_VIDEO || !is_key)
+-            goto discard;
+-
+         c->first_pts = pkt->pts;
+         c->play_started = 1;
+     }
+@@ -1682,21 +1687,19 @@
+     pkt->pts += c->pts_offset - c->first_pts;
+     pkt->dts += c->pts_offset - c->first_pts;
+ 
+-    if (pkt->pts < 0)
+-        goto discard;
+-
+-    /* clean up after DVD muxers which end seamless PGs on duplicate or partial AC3 samples */
++    /* clean up after DVD muxers which end seamless PGs on partial AC3 samples */
+     if (st_subdemux->codecpar->codec_type == AVMEDIA_TYPE_AUDIO &&
+         st_subdemux->codecpar->codec_id == AV_CODEC_ID_AC3) {
+ 
+-        if (pkt->pts <= c->prev_pts[pkt->stream_index])
+-            goto discard;
+-
+         ret = av_ac3_parse_header(pkt->buf->data, pkt->size,
+                                   &ac3_bitstream_id, &ac3_frame_size);
+ 
+         if (ret < 0 || pkt->size != ac3_frame_size)
+             goto discard;
++
++        /* dvd2mkv: whole frames sharing a timestamp are not duplicates; nudge instead of dropping */
++        if (c->prev_pts[pkt->stream_index] != AV_NOPTS_VALUE)
++            pkt->pts = pkt->dts = FFMAX(pkt->pts, c->prev_pts[pkt->stream_index] + 1);
+     }
+ 
+     av_log(s, AV_LOG_TRACE, "st=%d pts=%" PRId64 " dts=%" PRId64 " "
